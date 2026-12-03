@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:geocoding/geocoding.dart';
 
@@ -7,6 +9,32 @@ import 'address_normalize.dart';
 class GeocodingUtils {
   static bool _localeInitialized = false;
 
+  /// 행정동 중심 좌표 메모리 캐시 (중복 지오코더 호출 방지, 최대 200건)
+  static final Map<String, Location> _dongAnchorCache = <String, Location>{};
+  static const int _maxAnchorCacheSize = 200;
+
+  /// 상세 주소 좌표가 소속 행정동 중심 좌표에서 벗어날 수 있는 최대 허용 반경 (km)
+  /// 예: 강남구 압구정동 ↔ 성북구 성북동 약 8.5km → 5km 초과로 오매칭 차단
+  static const double maxDetailAnchorDistanceKm = 5.0;
+
+  /// 조건부 GPS 타이브레이커 허용 반경 (km) — 갤러리 재캡처 오판 방지
+  static const double gpsTieBreakerRadiusKm = 3.0;
+
+  @visibleForTesting
+  static Future<List<Location>> Function(String address)?
+      locationFromAddressOverride;
+
+  @visibleForTesting
+  static Future<List<String>> Function(String query)? addressSearchOverride;
+
+  @visibleForTesting
+  static void resetForTest() {
+    locationFromAddressOverride = null;
+    addressSearchOverride = null;
+    _dongAnchorCache.clear();
+    _localeInitialized = false;
+  }
+
   static final RegExp _sidoPrefixRe = RegExp(
     r'^(?:대한민국\s+)?(?:서울(?:특별시|시)?|부산(?:광역시|시)?|대구(?:광역시|시)?|인천(?:광역시|시)?|광주(?:광역시|시)?|대전(?:광역시|시)?|울산(?:광역시|시)?|세종(?:특별자치시|시)?|경기(?:도)?|강원(?:특별자치도|도)?|충북|충청북도|충남|충청남도|전북|전북특별자치도|전라북도|전남|전라남도|경북|경상북도|경남|경상남도|제주(?:특별자치도|도)?)',
   );
@@ -14,6 +42,35 @@ class GeocodingUtils {
   static final RegExp _adminPrefixRepeatRe = RegExp(
     r'(서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주)\s+[가-힣]+(?:시|군|구)(?:\s+[가-힣]+구)?',
   );
+
+  static final RegExp _dongTokenRe = RegExp(r'^[가-힣]{1,6}(?:동|읍|면|리|가)$');
+
+  /// 주소가 광역 시/도 접두어를 포함하고 있는지 확인
+  static bool hasSidoPrefix(String address) {
+    final s = _spaceKoreanAdminTokens(normalizeAddressForGeocode(address));
+    return s.isNotEmpty && _sidoPrefixRe.hasMatch(s);
+  }
+
+  /// 두 좌표 간 직선거리(km, Haversine)
+  static double distanceKm(
+    double lat1,
+    double lng1,
+    double lat2,
+    double lng2,
+  ) {
+    const double earthRadiusKm = 6371.0;
+    final dLat = _degToRad(lat2 - lat1);
+    final dLng = _degToRad(lng2 - lng1);
+    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
+        math.cos(_degToRad(lat1)) *
+            math.cos(_degToRad(lat2)) *
+            math.sin(dLng / 2) *
+            math.sin(dLng / 2);
+    final c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
+    return earthRadiusKm * c;
+  }
+
+  static double _degToRad(double deg) => deg * (math.pi / 180.0);
 
   /// 대한민국 영토 바운더리 체크 (위도 33.1~38.6, 경도 124.6~132.0).
   /// `null`, `0.0`, `NaN`, 해외 좌표를 모두 무효 처리합니다.
@@ -26,8 +83,20 @@ class GeocodingUtils {
   static bool _isValidSouthKorea(Location loc) =>
       isValidSouthKoreaCoord(loc.latitude, loc.longitude);
 
+  /// 대한민국 실제 행정구(자치구·일반구) 목록 — '압구정동' → '압구 정동' 같은 오절단 방지용
+  static final RegExp _gluedGuDongRe = RegExp(
+    r'(?:^|(?<=\s))('
+    r'강남구|강동구|강북구|강서구|관악구|광진구|구로구|금천구|노원구|도봉구|동대문구|동작구|마포구|서대문구|서초구|성동구|성북구|송파구|양천구|영등포구|용산구|은평구|종로구|중구|중랑구|'
+    r'금정구|남구|동구|동래구|부산진구|북구|사상구|사하구|서구|수영구|연제구|영도구|해운대구|'
+    r'달서구|수성구|계양구|남동구|미추홀구|부평구|연수구|광산구|대덕구|유성구|'
+    r'권선구|영통구|장안구|팔달구|분당구|수정구|중원구|덕양구|일산동구|일산서구|기흥구|수지구|처인구|단원구|상록구|만안구|동안구|소사구|오정구|원미구|'
+    r'상당구|서원구|청원구|흥덕구|동남구|서북구|덕진구|완산구|마산합포구|마산회원구|성산구|의창구|진해구'
+    r')([가-힣]{1,6}(?:동|읍|면|가|로|길))',
+  );
+
   /// 붙여쓰기된 한국 행정구역을 지오코더가 잘 읽도록 띄어쓰기 보정합니다.
-  /// 예) `부천시원미구 중동` → `부천시 원미구 중동`, `본오동963-9` → `본오동 963-9`
+  /// 예) `부천시원미구 중동` → `부천시 원미구 중동`, `강남구역삼동` → `강남구 역삼동`, `본오동963-9` → `본오동 963-9`
+  /// 주의: `압구정동`, `압구정로`처럼 이름 내부에 '구'가 포함된 동·도로명은 절대 분리하지 않습니다.
   static String _spaceKoreanAdminTokens(String input) {
     var s = input.trim();
     if (s.isEmpty) return '';
@@ -36,9 +105,9 @@ class GeocodingUtils {
       RegExp(r'([가-힣]{2,}시)([가-힣]{1,4}구)(?=\s|$|[가-힣\d])'),
       (m) => '${m.group(1)} ${m.group(2)}',
     );
-    // 구+동/읍/면/로/길 붙여쓰기 분리 (예: 강남구역삼동 → 강남구 역삼동)
+    // 실제 행정구+동/읍/면/로/길 붙여쓰기만 안전 분리 (압구정동 오절단 방지)
     s = s.replaceAllMapped(
-      RegExp(r'([가-힣]{1,4}구)([가-힣]{1,6}(?:동|읍|면|가|로|길))'),
+      _gluedGuDongRe,
       (m) => '${m.group(1)} ${m.group(2)}',
     );
     // 동/읍/면/리/가/로/길 뒤에 숫자 번지가 바로 붙은 경우 분리 (예: 본오동963-9 → 본오동 963-9)
@@ -92,16 +161,44 @@ class GeocodingUtils {
     addCandidate(addr);
 
     // 2. 도로명/지번 행정 단위 + 번지/도로번호 보존 폴백
+    final unitInfo = _extractUnitInfo(primary);
+    if (unitInfo != null) {
+      final unitOnly = unitInfo.unitOnly;
+      if (unitInfo.roadSubBranch != null && unitInfo.numberAfterUnit != null) {
+        addCandidate(
+          '$unitOnly ${unitInfo.roadSubBranch} ${unitInfo.numberAfterUnit}',
+        );
+      }
+      if (unitInfo.roadSubBranch != null) {
+        addCandidate('$unitOnly ${unitInfo.roadSubBranch}');
+      }
+      if (unitInfo.numberAfterUnit != null) {
+        addCandidate('$unitOnly ${unitInfo.numberAfterUnit}');
+      }
+      addCandidate(unitOnly);
+    }
+
+    // 3. 핵심 후보에 국가명('대한민국 ') 접두어 보강 (후보 과다로 인한 저장 지연 방지를 위해 상위 3개 핵심 후보에만 적용)
+    final baseSnapshot = candidates.take(3).toList();
+    for (final c in baseSnapshot) {
+      if (!c.startsWith('대한민국')) {
+        addCandidate('대한민국 $c');
+      }
+    }
+
+    return candidates.take(6).toList();
+  }
+
+  static _AdminUnitInfo? _extractUnitInfo(String primary) {
     final tokens = primary.split(RegExp(r'\s+'));
     final List<String> unitTokens = [];
-    String? roadSubBranch; // 예: 327번길
+    String? roadSubBranch;
     String? numberAfterUnit;
     bool foundUnit = false;
 
     for (int i = 0; i < tokens.length; i++) {
       final t = tokens[i];
       // 예: "합정동삼아빌딩"처럼 동 뒤에 상호명이 붙여쓰기된 경우 동까지만 절삭
-      // 도로명("영동대로", "강동대로")·일반 상호("파리바게뜨") 오절단을 막기 위해 '동' 단위 + 비(로/길/구/시)로 한정
       final gluedDongMatch = RegExp(
         r'^([가-힣]{2,6}동)([가-힣]{2,})$',
       ).firstMatch(t);
@@ -126,7 +223,6 @@ class GeocodingUtils {
       if (isRoad || isDong) {
         foundUnit = true;
         int nextIdx = i + 1;
-        // 도로명 '시민대로 327번길 11' 또는 '테헤란로 14길 5' 보존
         if (isRoad && nextIdx < tokens.length) {
           final maybeBranch = tokens[nextIdx];
           if (RegExp(r'^\d+(?:번길|길)$').hasMatch(maybeBranch)) {
@@ -144,32 +240,16 @@ class GeocodingUtils {
       }
     }
 
-    if (foundUnit) {
-      final unitOnly = unitTokens.join(' ');
-      if (roadSubBranch != null && numberAfterUnit != null) {
-        addCandidate('$unitOnly $roadSubBranch $numberAfterUnit');
-      }
-      if (roadSubBranch != null) {
-        addCandidate('$unitOnly $roadSubBranch');
-      }
-      if (numberAfterUnit != null) {
-        addCandidate('$unitOnly $numberAfterUnit');
-      }
-      addCandidate(unitOnly);
-    }
-
-    // 3. 핵심 후보에 국가명('대한민국 ') 접두어 보강 (후보 과다로 인한 저장 지연 방지를 위해 상위 3개 핵심 후보에만 적용)
-    final baseSnapshot = candidates.take(3).toList();
-    for (final c in baseSnapshot) {
-      if (!c.startsWith('대한민국')) {
-        addCandidate('대한민국 $c');
-      }
-    }
-
-    return candidates.take(6).toList();
+    if (!foundUnit) return null;
+    return _AdminUnitInfo(
+      unitOnly: unitTokens.join(' '),
+      roadSubBranch: roadSubBranch,
+      numberAfterUnit: numberAfterUnit,
+    );
   }
 
   static Future<void> _ensureKoreanLocale() async {
+    if (locationFromAddressOverride != null) return;
     if (_localeInitialized) return;
     _localeInitialized = true;
     try {
@@ -177,58 +257,444 @@ class GeocodingUtils {
     } catch (_) {}
   }
 
-  /// 상세 주소로 좌표 변환을 시도하고, 실패 시 정제·띄어쓰기 보정·번지/도로명·동 단위·대한민국 접두어·로컬 주소 DB 보완 순으로 재시도합니다.
+  static Future<Location?> _geocodeRaw(
+    String query, {
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    try {
+      final locations = locationFromAddressOverride != null
+          ? await locationFromAddressOverride!(query)
+          : await locationFromAddress(query).timeout(timeout);
+      for (final loc in locations) {
+        if (_isValidSouthKorea(loc)) {
+          return loc;
+        }
+      }
+    } catch (e) {
+      debugPrint('좌표 변환 실패 (주소: $query): $e');
+    }
+    return null;
+  }
+
+  static Future<Location?> _geocodeDongAnchor(String fullAdminName) async {
+    final key = fullAdminName.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (key.isEmpty) return null;
+    final cached = _dongAnchorCache[key];
+    if (cached != null) return cached;
+
+    final query = key.startsWith('대한민국') ? key : '대한민국 $key';
+    final loc = await _geocodeRaw(query, timeout: const Duration(seconds: 4));
+    if (loc != null) {
+      if (_dongAnchorCache.length >= _maxAnchorCacheSize) {
+        _dongAnchorCache.remove(_dongAnchorCache.keys.first);
+      }
+      _dongAnchorCache[key] = loc;
+    }
+    return loc;
+  }
+
+  static Future<List<String>> _searchLocalAddressDb(String query) async {
+    if (addressSearchOverride != null) {
+      return addressSearchOverride!(query);
+    }
+    try {
+      return await AddressRepository().search(query);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 시/도 문자열에서 권역 키 추출 (예: '서울 성북구 길음동' → '서울', '경기 부천시' → '경기')
+  static String? _extractSidoRegionKey(String? address) {
+    if (address == null || address.trim().isEmpty) return null;
+    final s = _spaceKoreanAdminTokens(normalizeAddressForGeocode(address));
+    final m = _sidoPrefixRe.firstMatch(s);
+    if (m == null) return null;
+    final raw = m.group(0)!.replaceFirst(RegExp(r'^대한민국\s+'), '').trim();
+    if (raw.startsWith('서울')) return '서울';
+    if (raw.startsWith('경기')) return '경기';
+    if (raw.startsWith('인천')) return '인천';
+    if (raw.startsWith('부산')) return '부산';
+    if (raw.startsWith('대구')) return '대구';
+    if (raw.startsWith('광주')) return '광주';
+    if (raw.startsWith('대전')) return '대전';
+    if (raw.startsWith('울산')) return '울산';
+    if (raw.startsWith('세종')) return '세종';
+    if (raw.startsWith('강원')) return '강원';
+    if (raw.startsWith('충북') || raw.startsWith('충청북')) return '충북';
+    if (raw.startsWith('충남') || raw.startsWith('충청남')) return '충남';
+    if (raw.startsWith('전북') || raw.startsWith('전라북')) return '전북';
+    if (raw.startsWith('전남') || raw.startsWith('전라남')) return '전남';
+    if (raw.startsWith('경북') || raw.startsWith('경상북')) return '경북';
+    if (raw.startsWith('경남') || raw.startsWith('경상남')) return '경남';
+    if (raw.startsWith('제주')) return '제주';
+    return null;
+  }
+
+  static bool _isMetroRegion(String? regionKey) =>
+      regionKey == '서울' || regionKey == '경기' || regionKey == '인천';
+
+  /// 시/도 누락 주소에서 동 토큰과 나머지 상세 주소(건물/아파트/번지)를 분리합니다.
+  /// 예) `압구정동 한양1차아파트` → dongToken=`압구정동`, detail=`한양1차아파트`
+  static ({String dongToken, String? guToken, String detail})?
+      _extractShortDongParts(String normalized) {
+    final tokens = normalized.split(RegExp(r'\s+')).where((e) => e.isNotEmpty).toList();
+    if (tokens.isEmpty) return null;
+
+    String? guToken;
+    for (int i = 0; i < tokens.length; i++) {
+      final t = tokens[i];
+      if (i == 0 && RegExp(r'^[가-힣]{1,5}(?:시|군|구)$').hasMatch(t)) {
+        guToken = t;
+        continue;
+      }
+      // 동+건물명 붙여쓰기 분리 (예: 합정동삼아빌딩)
+      final glued = RegExp(r'^([가-힣]{2,6}동)([가-힣]{2,})$').firstMatch(t);
+      if (glued != null &&
+          !t.endsWith('동') &&
+          !t.endsWith('구') &&
+          !t.endsWith('시') &&
+          !t.endsWith('로') &&
+          !t.endsWith('길')) {
+        final rest = [glued.group(2)!, ...tokens.sublist(i + 1)].join(' ').trim();
+        return (dongToken: glued.group(1)!, guToken: guToken, detail: rest);
+      }
+      if (_dongTokenRe.hasMatch(t)) {
+        final rest = tokens.sublist(i + 1).join(' ').trim();
+        return (dongToken: t, guToken: guToken, detail: rest);
+      }
+      // 첫 2토큰 안에 동 단위가 없으면 중단
+      if (i >= 2) break;
+    }
+    return null;
+  }
+
+  /// 시/도 없는 주소(예: `압구정동 한양1차아파트`, `신사동 가로수길`)를
+  /// 1순위: 유일 행정동 → 2순위: 건물명/도착지 불변 팩트 → 3순위: 조건부 GPS → 4순위: 5km 앵커 검증
+  /// 순으로 안전하게 좌표 변환합니다.
+  static Future<Location?> _resolveWithoutSidoPrefix(
+    String normalized, {
+    double? peerLat,
+    double? peerLng,
+    String? peerAddress,
+    double? hintGpsLat,
+    double? hintGpsLng,
+  }) async {
+    final parts = _extractShortDongParts(normalized);
+    if (parts == null) return null;
+
+    final rawMatches = await _searchLocalAddressDb(parts.dongToken);
+    if (rawMatches.isEmpty) return null;
+
+    // 마지막 행정구역 토큰이 dongToken과 정확히 일치하는 행만 필터 (예: 길음동 ↔ 길음리 오매칭 방지)
+    var exactMatches = rawMatches.where((fullName) {
+      final toks = fullName.trim().split(RegExp(r'\s+'));
+      return toks.isNotEmpty && toks.last == parts.dongToken;
+    }).toList();
+
+    // 입력에 시/군/구 토큰(예: '강남구 신사동', '부천시 중동')이 포함되어 있으면 그 구로 좁힘
+    if (parts.guToken != null && exactMatches.length > 1) {
+      final guFiltered = exactMatches
+          .where((m) => m.contains(parts.guToken!))
+          .toList();
+      if (guFiltered.isNotEmpty) {
+        exactMatches = guFiltered;
+      }
+    }
+
+    if (exactMatches.isEmpty) return null;
+
+    // [1순위] 전국 유일 행정동 (예: 압구정동 → 서울특별시 강남구 압구정동)
+    if (exactMatches.length == 1) {
+      return _geocodeFullAdminWithAnchorGuard(
+        exactMatches.first,
+        detail: parts.detail,
+      );
+    }
+
+    // [2~3순위] 동명이인 행정동 (예: 신사동 2곳, 삼성동 2곳, 중동 13곳)
+    // 후보가 많으면 상대방(도착지) 시/도·수도권 권역 우선으로 상위 최대 5개 선별
+    final peerRegion = _extractSidoRegionKey(peerAddress);
+    final prioritized = List<String>.from(exactMatches);
+    if (peerRegion != null) {
+      prioritized.sort((a, b) {
+        int rank(String full) {
+          final r = _extractSidoRegionKey(full);
+          if (r == peerRegion) return 0;
+          if (_isMetroRegion(peerRegion) && _isMetroRegion(r)) return 1;
+          return 2;
+        }
+        return rank(a).compareTo(rank(b));
+      });
+    }
+
+    final candidatesToEval = prioritized.take(5).toList();
+    final hasPeerCoord = isValidSouthKoreaCoord(peerLat, peerLng);
+    final hasGpsCoord = isValidSouthKoreaCoord(hintGpsLat, hintGpsLng);
+
+    final evaluated = <_EvaluatedDongCandidate>[];
+    for (final fullAdmin in candidatesToEval) {
+      final anchor = await _geocodeDongAnchor(fullAdmin);
+      if (anchor == null) continue;
+
+      Location chosen = anchor;
+      bool detailMatchedWithinAnchor = false;
+      if (parts.detail.isNotEmpty) {
+        final detailLoc = await _geocodeRaw('대한민국 $fullAdmin ${parts.detail}');
+        if (detailLoc != null) {
+          final distFromAnchor = distanceKm(
+            detailLoc.latitude,
+            detailLoc.longitude,
+            anchor.latitude,
+            anchor.longitude,
+          );
+          if (distFromAnchor <= maxDetailAnchorDistanceKm) {
+            chosen = detailLoc;
+            // 단순 동 중심 좌표가 아닌 실제 상세 위치가 잡힌 경우 보너스 부여
+            detailMatchedWithinAnchor = distFromAnchor > 0.03;
+          }
+        }
+      }
+
+      final double? peerDist = hasPeerCoord
+          ? distanceKm(chosen.latitude, chosen.longitude, peerLat!, peerLng!)
+          : null;
+      final double? gpsDist = hasGpsCoord
+          ? distanceKm(anchor.latitude, anchor.longitude, hintGpsLat!, hintGpsLng!)
+          : null;
+
+      evaluated.add(
+        _EvaluatedDongCandidate(
+          fullAdmin: fullAdmin,
+          location: chosen,
+          detailMatched: detailMatchedWithinAnchor,
+          peerDistKm: peerDist,
+          gpsDistKm: gpsDist,
+        ),
+      );
+    }
+
+    if (evaluated.isEmpty) return null;
+    if (evaluated.length == 1) return evaluated.first.location;
+
+    final double? minPeerDist = hasPeerCoord
+        ? evaluated
+            .map((e) => e.peerDistKm!)
+            .reduce((a, b) => a < b ? a : b)
+        : null;
+
+    // 불변 팩트(건물명 매칭 + 도착지 거리/권역) 최우선 점수 산정 + 조건부 GPS 타이브레이커
+    _EvaluatedDongCandidate best = evaluated.first;
+    double bestScore = -1e9;
+    for (final c in evaluated) {
+      double score = 0.0;
+
+      // 2순위 A: 상세 건물/아파트명이 해당 행정동 반경 5km 내에서 실제 매칭됨
+      if (c.detailMatched) {
+        score += 40.0;
+      }
+
+      // 2순위 B: 같은 콜의 상대방(도착지)과의 거리·권역 비교 (갤러리 재캡처에도 불변)
+      if (c.peerDistKm != null) {
+        final d = c.peerDistKm!;
+        if (d > 80.0) {
+          // 타 시/도 원거리(예: 서울↔대전 145km, 서울↔부산 330km) 강력 감점
+          score -= 120.0;
+        } else {
+          // 가까울수록 높은 점수 (최대 50점)
+          score += math.max(0.0, 50.0 - d * 1.2);
+        }
+      } else if (peerRegion != null) {
+        final r = _extractSidoRegionKey(c.fullAdmin);
+        if (r == peerRegion) {
+          score += 30.0;
+        } else if (_isMetroRegion(peerRegion) && _isMetroRegion(r)) {
+          score += 15.0;
+        }
+      }
+
+      // 3순위: 조건부 실시간 GPS 타이브레이커
+      // - 후보 동 반경 3km 이내 AND 상대방(도착지)과 모순되지 않을 때만 소폭 가점(+12)
+      // - 타 지역(집)에서 갤러리 재캡처 시에는 2순위(도착지/건물명)를 절대 뒤집지 못함
+      if (c.gpsDistKm != null && c.gpsDistKm! <= gpsTieBreakerRadiusKm) {
+        final bool contradictsPeer = c.peerDistKm != null &&
+            minPeerDist != null &&
+            (c.peerDistKm! - minPeerDist) > 15.0;
+        if (!contradictsPeer) {
+          score += 12.0;
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+
+    debugPrint(
+      '동명이인 행정동 판별 완료 ($normalized → ${best.fullAdmin}, score=${bestScore.toStringAsFixed(1)})',
+    );
+    return best.location;
+  }
+
+  /// 확정된 풀 행정동(`fullAdmin`)과 상세 지명(`detail`)을 지오코딩하되,
+  /// 상세 좌표가 행정동 중심(anchor)에서 5km 이상 벗어나면 오매칭으로 폐기하고 anchor를 반환합니다.
+  static Future<Location?> _geocodeFullAdminWithAnchorGuard(
+    String fullAdmin, {
+    required String detail,
+  }) async {
+    final anchor = await _geocodeDongAnchor(fullAdmin);
+
+    if (detail.isNotEmpty) {
+      final detailQueries = <String>[
+        '대한민국 $fullAdmin $detail',
+        '$fullAdmin $detail',
+      ];
+      for (final q in detailQueries) {
+        final detailLoc = await _geocodeRaw(q);
+        if (detailLoc != null) {
+          if (anchor != null) {
+            final dist = distanceKm(
+              detailLoc.latitude,
+              detailLoc.longitude,
+              anchor.latitude,
+              anchor.longitude,
+            );
+            if (dist > maxDetailAnchorDistanceKm) {
+              debugPrint(
+                '지오코딩 오매칭 차단: "$q" 좌표가 "$fullAdmin" 중심에서 ${dist.toStringAsFixed(1)}km 이탈 → 행정동 좌표로 폴백',
+              );
+              continue;
+            }
+          }
+          return detailLoc;
+        }
+      }
+    }
+
+    return anchor;
+  }
+
+  /// 상세 주소로 좌표 변환을 시도하고,
+  /// 1) 시/도 누락 시 로컬 `address.db` 기반 풀주소 보강 + 동명이인 판별(불변 팩트 우선 + 조건부 GPS),
+  /// 2) 상세 주소 좌표의 행정동 중심 5km 이탈(오매칭 튐) 자동 차단,
+  /// 3) 정제·띄어쓰기 보정·번지/도로명·동 단위·대한민국 접두어 폴백 순으로 좌표를 구합니다.
   /// 대한민국 영토 내의 좌표가 아니면 null을 반환합니다.
-  static Future<Location?> getCoordinateFromAddressFallback(String address) async {
+  static Future<Location?> getCoordinateFromAddressFallback(
+    String address, {
+    double? peerLat,
+    double? peerLng,
+    String? peerAddress,
+    double? hintGpsLat,
+    double? hintGpsLng,
+  }) async {
     final addr = address.trim();
     if (addr.isEmpty) return null;
 
     await _ensureKoreanLocale();
 
-    final candidates = buildGeocodeCandidates(addr);
-    for (final candidate in candidates) {
-      try {
-        final List<Location> locations = await locationFromAddress(candidate)
-            .timeout(const Duration(seconds: 4));
-        for (final loc in locations) {
-          if (_isValidSouthKorea(loc)) {
-            if (candidate != addr) {
-              debugPrint('폴백 좌표 변환 성공 (주소: $candidate)');
-            }
-            return loc;
-          }
-        }
-      } catch (e) {
-        debugPrint('좌표 변환 실패 (주소: $candidate): $e');
+    final normalized = _spaceKoreanAdminTokens(normalizeAddressForGeocode(addr));
+    final bool hasSido = normalized.isNotEmpty && _sidoPrefixRe.hasMatch(normalized);
+
+    // [신규 1차] 시/도 누락 주소(예: '압구정동 한양1차아파트', '신사동 가로수길')는
+    // 로컬 address.db 로 풀행정구역을 먼저 보강하고 5km 앵커 검증을 거침
+    if (!hasSido && normalized.isNotEmpty) {
+      final resolved = await _resolveWithoutSidoPrefix(
+        normalized,
+        peerLat: peerLat,
+        peerLng: peerLng,
+        peerAddress: peerAddress,
+        hintGpsLat: hintGpsLat,
+        hintGpsLng: hintGpsLng,
+      );
+      if (resolved != null) {
+        return resolved;
       }
     }
 
-    // 4. 최후 폴백: 광역 시/도 없이 짧게 입력한 주소(예: '백석동', '역삼동 123')를 로컬 address.db(수도권 우선)로 보완
-    final normalized = _spaceKoreanAdminTokens(normalizeAddressForGeocode(addr));
-    if (normalized.isNotEmpty && !_sidoPrefixRe.hasMatch(normalized)) {
-      try {
-        final tokens = normalized.split(RegExp(r'\s+'));
-        final dongToken = tokens.firstWhere(
-          (t) => RegExp(r'^[가-힣]{1,6}(?:동|읍|면|리|가)$').hasMatch(t),
-          orElse: () => tokens.first,
-        );
-        final dbMatches = await AddressRepository().search(dongToken);
-        for (final fullName in dbMatches.take(2)) {
-          final query = '대한민국 $fullName';
-          try {
-            final locs = await locationFromAddress(query)
-                .timeout(const Duration(seconds: 6));
-            for (final loc in locs) {
-              if (_isValidSouthKorea(loc)) {
-                debugPrint('로컬 주소DB 보완 좌표 변환 성공 ($addr → $fullName)');
-                return loc;
-              }
-            }
-          } catch (_) {}
+    // [기존 2차 + 5km 앵커 검증] 풀주소(시/도 포함) 또는 로컬 DB 미매칭 주소 처리
+    final candidates = buildGeocodeCandidates(addr);
+    final deduped = _extractDedupedDetailedAddress(normalized);
+    final primary = deduped ?? normalized;
+    final unitInfo = _extractUnitInfo(primary);
+    final String? unitAnchorName = (hasSido && unitInfo != null)
+        ? unitInfo.unitOnly
+        : null;
+
+    Location? unitAnchorLoc;
+    bool anchorLoaded = false;
+    Future<Location?> getUnitAnchor() async {
+      if (anchorLoaded) return unitAnchorLoc;
+      anchorLoaded = true;
+      if (unitAnchorName == null) return null;
+      unitAnchorLoc = await _geocodeDongAnchor(unitAnchorName);
+      return unitAnchorLoc;
+    }
+
+    for (final candidate in candidates) {
+      final loc = await _geocodeRaw(candidate);
+      if (loc == null) continue;
+
+      // 풀주소 상세 후보(건물/아파트명 포함)가 행정동 중심에서 5km 초과 이탈하면 오매칭으로 건너뜀
+      final bool isBroaderThanUnit = unitAnchorName != null &&
+          candidate != unitAnchorName &&
+          candidate != '대한민국 $unitAnchorName';
+      if (isBroaderThanUnit) {
+        final anchor = await getUnitAnchor();
+        if (anchor != null) {
+          final dist = distanceKm(
+            loc.latitude,
+            loc.longitude,
+            anchor.latitude,
+            anchor.longitude,
+          );
+          if (dist > maxDetailAnchorDistanceKm) {
+            debugPrint(
+              '풀주소 오매칭 차단: "$candidate" 좌표가 "$unitAnchorName" 중심에서 ${dist.toStringAsFixed(1)}km 이탈',
+            );
+            continue;
+          }
         }
-      } catch (_) {}
+      }
+
+      if (candidate != addr) {
+        debugPrint('폴백 좌표 변환 성공 (주소: $candidate)');
+      }
+      return loc;
+    }
+
+    if (unitAnchorLoc != null) {
+      return unitAnchorLoc;
     }
 
     return null;
   }
+}
+
+class _AdminUnitInfo {
+  final String unitOnly;
+  final String? roadSubBranch;
+  final String? numberAfterUnit;
+
+  const _AdminUnitInfo({
+    required this.unitOnly,
+    this.roadSubBranch,
+    this.numberAfterUnit,
+  });
+}
+
+class _EvaluatedDongCandidate {
+  final String fullAdmin;
+  final Location location;
+  final bool detailMatched;
+  final double? peerDistKm;
+  final double? gpsDistKm;
+
+  const _EvaluatedDongCandidate({
+    required this.fullAdmin,
+    required this.location,
+    required this.detailMatched,
+    this.peerDistKm,
+    this.gpsDistKm,
+  });
 }

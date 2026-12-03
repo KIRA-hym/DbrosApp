@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb, kDebugMode, debugPrint;
+import 'package:geolocator/geolocator.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -528,10 +529,57 @@ class DriveLogDatabase {
         out['start_lat'] = null;
         out['start_lng'] = null;
       }
+      final endLatVal = (out['end_lat'] as num?)?.toDouble();
+      final endLngVal = (out['end_lng'] as num?)?.toDouble();
+      if (!GeocodingUtils.isValidSouthKoreaCoord(endLatVal, endLngVal)) {
+        out['end_lat'] = null;
+        out['end_lng'] = null;
+      }
+
       final startLocStr = out['start_location']?.toString().trim() ?? '';
-      if (startLocStr.isNotEmpty && (out['start_lat'] == null || out['start_lng'] == null)) {
+      final endLocStr = out['end_location']?.toString().trim() ?? '';
+      final bool needStart =
+          startLocStr.isNotEmpty && (out['start_lat'] == null || out['start_lng'] == null);
+      final bool needEnd =
+          endLocStr.isNotEmpty && (out['end_lat'] == null || out['end_lng'] == null);
+
+      // 실시간 자동등록일 때만 마지막 GPS를 조건부 보조 힌트로 조회 (갤러리 재캡처 오판 방지를 위해 3순위 타이브레이커 전용)
+      double? hintGpsLat;
+      double? hintGpsLng;
+      final isAutoScreenshot =
+          out['registration_source']?.toString() == 'screenshot_auto';
+      if (isAutoScreenshot && (needStart || needEnd)) {
         try {
-          final loc = await GeocodingUtils.getCoordinateFromAddressFallback(startLocStr);
+          final lastPos = await Geolocator.getLastKnownPosition()
+              .timeout(const Duration(milliseconds: 300));
+          if (lastPos != null &&
+              GeocodingUtils.isValidSouthKoreaCoord(
+                lastPos.latitude,
+                lastPos.longitude,
+              )) {
+            hintGpsLat = lastPos.latitude;
+            hintGpsLng = lastPos.longitude;
+          }
+        } catch (_) {}
+      }
+
+      // 풀주소(시/도 포함)가 있는 쪽을 먼저 지오코딩하여, 시/도가 누락된 상대방 주소의 동명이인 판별 힌트로 활용
+      final bool geocodeEndFirst = needEnd &&
+          needStart &&
+          !GeocodingUtils.hasSidoPrefix(startLocStr) &&
+          GeocodingUtils.hasSidoPrefix(endLocStr);
+
+      Future<void> geocodeStart() async {
+        if (!needStart) return;
+        try {
+          final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+            startLocStr,
+            peerLat: (out['end_lat'] as num?)?.toDouble(),
+            peerLng: (out['end_lng'] as num?)?.toDouble(),
+            peerAddress: endLocStr.isNotEmpty ? endLocStr : null,
+            hintGpsLat: hintGpsLat,
+            hintGpsLng: hintGpsLng,
+          );
           if (loc != null) {
             out['start_lat'] = loc.latitude;
             out['start_lng'] = loc.longitude;
@@ -539,21 +587,30 @@ class DriveLogDatabase {
         } catch (_) {}
       }
 
-      final endLatVal = (out['end_lat'] as num?)?.toDouble();
-      final endLngVal = (out['end_lng'] as num?)?.toDouble();
-      if (!GeocodingUtils.isValidSouthKoreaCoord(endLatVal, endLngVal)) {
-        out['end_lat'] = null;
-        out['end_lng'] = null;
-      }
-      final endLocStr = out['end_location']?.toString().trim() ?? '';
-      if (endLocStr.isNotEmpty && (out['end_lat'] == null || out['end_lng'] == null)) {
+      Future<void> geocodeEnd() async {
+        if (!needEnd) return;
         try {
-          final loc = await GeocodingUtils.getCoordinateFromAddressFallback(endLocStr);
+          final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+            endLocStr,
+            peerLat: (out['start_lat'] as num?)?.toDouble(),
+            peerLng: (out['start_lng'] as num?)?.toDouble(),
+            peerAddress: startLocStr.isNotEmpty ? startLocStr : null,
+            hintGpsLat: hintGpsLat,
+            hintGpsLng: hintGpsLng,
+          );
           if (loc != null) {
             out['end_lat'] = loc.latitude;
             out['end_lng'] = loc.longitude;
           }
         } catch (_) {}
+      }
+
+      if (geocodeEndFirst) {
+        await geocodeEnd();
+        await geocodeStart();
+      } else {
+        await geocodeStart();
+        await geocodeEnd();
       }
 
       row['start_lat'] = out['start_lat'];
