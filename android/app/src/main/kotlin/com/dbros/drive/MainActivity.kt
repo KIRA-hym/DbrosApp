@@ -1,9 +1,11 @@
 package com.dbros.drive
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -70,6 +72,15 @@ class MainActivity : FlutterActivity() {
                         result.success(path)
                     } catch (e: Exception) {
                         result.error("WRITE_FAILED", e.message, null)
+                    }
+                }
+                "getDeviceId" -> {
+                    try {
+                        @SuppressLint("HardwareIds")
+                        val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+                        result.success(androidId)
+                    } catch (e: Exception) {
+                        result.error("DEVICE_ID_ERROR", e.message, null)
                     }
                 }
                 else -> result.notImplemented()

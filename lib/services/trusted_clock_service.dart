@@ -165,6 +165,25 @@ class TrustedClockService {
     return false;
   }
 
+  /// Cloud Functions 등 신뢰할 수 있는 백엔드 응답의 서버 시각(UTC ms)을 즉시 앵커로 반영
+  static Future<void> applyServerTimeMs(int serverUtcMs) async {
+    if (nowOverride != null || serverUtcMs <= 0) return;
+    if (!_stopwatch.isRunning) {
+      _stopwatch.start();
+    }
+    final elapsedNow = _stopwatch.elapsedMilliseconds;
+    _serverAnchorUtcMs = serverUtcMs;
+    _stopwatchAnchorMs = elapsedNow;
+    _lastSyncedElapsedMs = elapsedNow;
+    _isServerSynced = true;
+    _highWaterMs = serverUtcMs;
+    try {
+      final prefs = _prefs ?? await SharedPreferences.getInstance();
+      _prefs = prefs;
+      await prefs.setInt(_highWaterKey, _highWaterMs);
+    } catch (_) {}
+  }
+
   /// 테스트 전용: 서버 동기화 상태 시뮬레이션
   @visibleForTesting
   static void setServerAnchorForTest(int serverUtcMs) {

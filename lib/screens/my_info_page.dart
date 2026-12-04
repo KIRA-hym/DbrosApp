@@ -176,7 +176,7 @@ class MyInfoPage extends StatelessWidget {
           } else {
             final expireDate = PremiumService.promoOrTrialExpireDate;
             final remainDays = PremiumService.remainingTrialDays;
-            if (expireDate != null && expireDate.isAfter(DateTime.now())) {
+            if (expireDate != null) {
               final ddaySuffix = remainDays != null ? ' · D-$remainDays' : '';
               text = '무료 체험 중 (${DateFormat('yyyy.MM.dd').format(expireDate)} 까지$ddaySuffix)';
             }

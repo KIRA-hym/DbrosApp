@@ -29,9 +29,9 @@ async function doGenerate() {
   snapshot.forEach(doc => {
     const data = doc.data();
     if (data.start_lat && data.start_lng) {
-      const type = data.program || 'other';
+      const program = data.program || 'other';
       const created_at = data.timestamp ? data.timestamp.toDate().toISOString() : new Date().toISOString();
-      const rawKey = `${created_at}_${type}`;
+      const rawKey = `${created_at}_${program}`;
       const corrKey = rawKey.replace(/[^a-zA-Z0-9_\-가-힣]/g, '_');
       
       const corr = correctionsMap.get(corrKey);
@@ -51,14 +51,15 @@ async function doGenerate() {
       
       const latR = parseFloat(lat).toFixed(4);
       const lngR = parseFloat(lng).toFixed(4);
-      const dedupKey = `${latR}_${lngR}_${type}`;
+      const dedupKey = `${latR}_${lngR}_${program}`;
       if (seen.has(dedupKey)) return; // 중복 스킵
       seen.add(dedupKey);
 
       points.push({
         start_lat: lat,
         start_lng: lng,
-        type: type,
+        type: 'shared',
+        program: program,
         start_location: sl,
         end_location: el,
         gross_fare: data.gross_fare || 0,
@@ -66,11 +67,11 @@ async function doGenerate() {
         created_at: created_at
       });
 
-      if (type.includes('카카오')) stats.kakao++;
-      else if (type.includes('로지')) stats.logi++;
-      else if (type.includes('콜마너')) stats.colmaner++;
-      else if (type.includes('티맵')) stats.tmap++;
-      else if (type.includes('핸들')) stats.handle++;
+      if (program.includes('카카오')) stats.kakao++;
+      else if (program.includes('로지')) stats.logi++;
+      else if (program.includes('콜마너')) stats.colmaner++;
+      else if (program.includes('티맵')) stats.tmap++;
+      else if (program.includes('핸들')) stats.handle++;
       stats.total++;
     }
   });
@@ -94,7 +95,9 @@ async function doGenerate() {
     points: points.map(p => ({
       lat: p.start_lat,
       lng: p.start_lng,
-      t: p.type,
+      type: 'shared',
+      program: p.program,
+      t: p.program, // 하위호환 유지
       sl: p.start_location,
       el: p.end_location,
       f: p.gross_fare,
@@ -268,3 +271,658 @@ exports.revenuecatWebhook = onRequest({ cors: true }, async (req, res) => {
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
 const admob = require('./admob');
 exports.fetchAdmobStats = admob.fetchAdmobStats;
+
+const {
+  computeEmailHash,
+  normalizeClientDeviceHash,
+  extractServerDeviceHash,
+  makeTrialHistoryDocId,
+  computeLaunchTrialExpiryMs,
+  computeKstPromoExpiryMs,
+} = require('./trial_helpers');
+
+const TRIAL_HISTORY_COLLECTION = 'trial_history';
+
+class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function verifyBearerAuth(req) {
+  const authHeader = req.headers.authorization || req.headers.Authorization || '';
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    throw new ApiError(401, 'UNAUTHENTICATED', '로그인이 필요합니다.');
+  }
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken) {
+    throw new ApiError(401, 'UNAUTHENTICATED', '유효한 인증 토큰이 없습니다.');
+  }
+  try {
+    const decoded = await admin.auth().verifyIdToken(idToken);
+    return {
+      uid: decoded.uid,
+      email: decoded.email || '',
+    };
+  } catch (err) {
+    console.error('verifyIdToken failed:', err);
+    throw new ApiError(401, 'INVALID_TOKEN', '로그인 인증이 만료되었습니다. 다시 로그인해주세요.');
+  }
+}
+
+function sendApiError(res, err, fallbackLogTag) {
+  if (err instanceof ApiError) {
+    res.status(err.status).json({
+      ok: false,
+      code: err.code,
+      message: err.message,
+    });
+    return;
+  }
+  console.error(`[${fallbackLogTag}] Unexpected error:`, err);
+  res.status(500).json({
+    ok: false,
+    code: 'INTERNAL',
+    message: '서버 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.',
+  });
+}
+
+function getTimestampMillis(value) {
+  if (!value) return null;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  return null;
+}
+
+/**
+ * 로그인/동기화 시 14일 무료 체험 자격 조회 + 기존 체험 완료 유저 자동 백필
+ */
+exports.checkTrialEligibility = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', message: 'POST 요청만 지원합니다.' });
+    return;
+  }
+
+  try {
+    const auth = await verifyBearerAuth(req);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const deviceHash = normalizeClientDeviceHash(body.deviceHash);
+
+    const userRef = db.collection('users').doc(auth.uid);
+    const userSnap = await userRef.get();
+    const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+    const effectiveEmail = auth.email || userData.email || '';
+    const emailHash = computeEmailHash(effectiveEmail);
+
+    const emailDocId = makeTrialHistoryDocId('launch_trial', 'email', emailHash);
+    const deviceDocId = makeTrialHistoryDocId('launch_trial', 'device', deviceHash);
+
+    const emailRef = emailDocId ? db.collection(TRIAL_HISTORY_COLLECTION).doc(emailDocId) : null;
+    const deviceRef = deviceDocId ? db.collection(TRIAL_HISTORY_COLLECTION).doc(deviceDocId) : null;
+
+    const [emailSnap, deviceSnap] = await Promise.all([
+      emailRef ? emailRef.get() : Promise.resolve(null),
+      deviceRef ? deviceRef.get() : Promise.resolve(null),
+    ]);
+
+    const usedPromotionTypes = Array.isArray(userData.usedPromotionTypes)
+      ? userData.usedPromotionTypes.map(String)
+      : [];
+    const uidUsed = usedPromotionTypes.includes('launch_trial');
+    const emailUsed = Boolean(emailSnap && emailSnap.exists);
+    const deviceUsed = Boolean(deviceSnap && deviceSnap.exists);
+
+    // 기존(업데이트 전) 이미 14일 무료 체험 또는 프로모션을 사용한 유저의 이메일/기기 해시를 trial_history로 자동 백필
+    const hasNonTrialPromo = usedPromotionTypes.some((t) => t !== 'launch_trial');
+    const needsLaunchBackfill =
+      uidUsed && ((emailRef && !emailUsed) || (deviceRef && !deviceUsed));
+    const needsPromoDeviceBackfill =
+      hasNonTrialPromo &&
+      Boolean(deviceHash) &&
+      userData.lastPromoDeviceHash !== `device_${deviceHash}`;
+
+    if (needsLaunchBackfill || needsPromoDeviceBackfill) {
+      const batch = db.batch();
+      const nowServerTs = admin.firestore.FieldValue.serverTimestamp();
+      for (const promoType of usedPromotionTypes) {
+        const pEmailDocId = makeTrialHistoryDocId(promoType, 'email', emailHash);
+        const pDeviceDocId = makeTrialHistoryDocId(promoType, 'device', deviceHash);
+        const kind = promoType === 'launch_trial' ? 'launch_trial' : 'promo_code';
+        if (pEmailDocId) {
+          batch.set(
+            db.collection(TRIAL_HISTORY_COLLECTION).doc(pEmailDocId),
+            {
+              kind,
+              scope: 'email',
+              promoType,
+              uid: auth.uid,
+              emailHash,
+              ...(deviceHash ? { deviceHash } : {}),
+              source: 'auto_backfill',
+              updatedAt: nowServerTs,
+            },
+            { merge: true }
+          );
+        }
+        if (pDeviceDocId) {
+          batch.set(
+            db.collection(TRIAL_HISTORY_COLLECTION).doc(pDeviceDocId),
+            {
+              kind,
+              scope: 'device',
+              promoType,
+              uid: auth.uid,
+              ...(emailHash ? { emailHash } : {}),
+              deviceHash,
+              source: 'auto_backfill',
+              updatedAt: nowServerTs,
+            },
+            { merge: true }
+          );
+        }
+      }
+      if (deviceHash && userSnap.exists) {
+        const deviceUpdate = {};
+        if (uidUsed) deviceUpdate.lastTrialDeviceHash = `device_${deviceHash}`;
+        if (hasNonTrialPromo) deviceUpdate.lastPromoDeviceHash = `device_${deviceHash}`;
+        if (Object.keys(deviceUpdate).length > 0) {
+          batch.set(userRef, deviceUpdate, { merge: true });
+        }
+      }
+      await batch.commit();
+    }
+
+    const alreadyUsed = uidUsed || emailUsed || deviceUsed;
+    const reason = uidUsed ? 'uid' : emailUsed ? 'email' : deviceUsed ? 'device' : null;
+
+    res.status(200).json({
+      ok: true,
+      eligible: !alreadyUsed,
+      alreadyUsed,
+      reason,
+      serverNowMs: Date.now(),
+    });
+  } catch (err) {
+    sendApiError(res, err, 'checkTrialEligibility');
+  }
+});
+
+/**
+ * 14일 무료 체험 시작 (서버 시각 + UID/이메일 해시/기기 해시 3중 원자적 중복 차단)
+ */
+exports.startLaunchTrial = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', message: 'POST 요청만 지원합니다.' });
+    return;
+  }
+
+  try {
+    const auth = await verifyBearerAuth(req);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const platform = String(body.platform || '').toLowerCase();
+    const deviceHash = normalizeClientDeviceHash(body.deviceHash);
+
+    if (platform === 'android' && !deviceHash) {
+      throw new ApiError(
+        400,
+        'DEVICE_ID_REQUIRED',
+        '기기 식별 정보를 확인할 수 없습니다. 앱을 재시작한 뒤 다시 시도해주세요.'
+      );
+    }
+
+    const userRef = db.collection('users').doc(auth.uid);
+    const tokenEmailHash = computeEmailHash(auth.email);
+    const deviceDocId = makeTrialHistoryDocId('launch_trial', 'device', deviceHash);
+    const deviceRef = deviceDocId ? db.collection(TRIAL_HISTORY_COLLECTION).doc(deviceDocId) : null;
+
+    let grantedUntilMs = 0;
+    let serverNowMs = Date.now();
+
+    await db.runTransaction(async (tx) => {
+      const userSnap = await tx.get(userRef);
+      const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+      const effectiveEmail = auth.email || userData.email || '';
+      const emailHash = tokenEmailHash || computeEmailHash(effectiveEmail);
+      const emailDocId = makeTrialHistoryDocId('launch_trial', 'email', emailHash);
+      const emailRef = emailDocId ? db.collection(TRIAL_HISTORY_COLLECTION).doc(emailDocId) : null;
+
+      const [emailSnap, deviceSnap] = await Promise.all([
+        emailRef ? tx.get(emailRef) : Promise.resolve(null),
+        deviceRef ? tx.get(deviceRef) : Promise.resolve(null),
+      ]);
+
+      const usedPromotionTypes = Array.isArray(userData.usedPromotionTypes)
+        ? userData.usedPromotionTypes.map(String)
+        : [];
+
+      if (usedPromotionTypes.includes('launch_trial')) {
+        throw new ApiError(409, 'ALREADY_USED', '이미 무료 체험을 사용하셨습니다.');
+      }
+      if (emailSnap && emailSnap.exists) {
+        throw new ApiError(409, 'ALREADY_USED_EMAIL', '이미 무료 체험을 사용하신 계정(이메일)입니다.');
+      }
+      if (deviceSnap && deviceSnap.exists) {
+        throw new ApiError(409, 'ALREADY_USED_DEVICE', '이미 이 기기에서 14일 무료 체험을 사용하셨습니다.');
+      }
+
+      serverNowMs = Date.now();
+      const currentPremiumUntilMs = getTimestampMillis(userData.premiumUntil);
+      const newPremiumUntilMs = computeLaunchTrialExpiryMs(currentPremiumUntilMs, serverNowMs);
+      grantedUntilMs = newPremiumUntilMs;
+
+      const nowServerTs = admin.firestore.FieldValue.serverTimestamp();
+      const userUpdate = {
+        uid: auth.uid,
+        ...(effectiveEmail ? { email: effectiveEmail } : {}),
+        promoStartedAt: nowServerTs,
+        premiumUntil: admin.firestore.Timestamp.fromMillis(newPremiumUntilMs),
+        usedPromotionTypes: admin.firestore.FieldValue.arrayUnion('launch_trial'),
+        ...(deviceHash ? { lastTrialDeviceHash: `device_${deviceHash}` } : {}),
+      };
+      if (!userSnap.exists) {
+        userUpdate.createdAt = nowServerTs;
+        userUpdate.isBanned = false;
+        userUpdate.isAdmin = false;
+      }
+      tx.set(userRef, userUpdate, { merge: true });
+
+      if (emailRef) {
+        tx.set(emailRef, {
+          kind: 'launch_trial',
+          scope: 'email',
+          promoType: 'launch_trial',
+          uid: auth.uid,
+          emailHash,
+          ...(deviceHash ? { deviceHash } : {}),
+          usedAt: nowServerTs,
+        });
+      }
+      if (deviceRef) {
+        tx.set(deviceRef, {
+          kind: 'launch_trial',
+          scope: 'device',
+          promoType: 'launch_trial',
+          uid: auth.uid,
+          ...(emailHash ? { emailHash } : {}),
+          deviceHash,
+          usedAt: nowServerTs,
+        });
+      }
+    });
+
+    res.status(200).json({
+      ok: true,
+      premiumUntilMs: grantedUntilMs,
+      serverNowMs,
+    });
+  } catch (err) {
+    sendApiError(res, err, 'startLaunchTrial');
+  }
+});
+
+/**
+ * 프로모션 쿠폰 적용 (서버 KST 자정 기준 + 타입별 이메일/기기 해시 3중 중복 차단)
+ */
+exports.applyPromotionCode = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', message: 'POST 요청만 지원합니다.' });
+    return;
+  }
+
+  try {
+    const auth = await verifyBearerAuth(req);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const platform = String(body.platform || '').toLowerCase();
+    const deviceHash = normalizeClientDeviceHash(body.deviceHash);
+
+    if (!code) {
+      throw new ApiError(400, 'INVALID_CODE', '프로모션 코드를 입력해주세요.');
+    }
+    if (platform === 'android' && !deviceHash) {
+      throw new ApiError(
+        400,
+        'DEVICE_ID_REQUIRED',
+        '기기 식별 정보를 확인할 수 없습니다. 앱을 재시작한 뒤 다시 시도해주세요.'
+      );
+    }
+
+    const codeRef = db.collection('promotion_codes').doc(code);
+    const userRef = db.collection('users').doc(auth.uid);
+    const tokenEmailHash = computeEmailHash(auth.email);
+
+    let grantedUntilMs = 0;
+    let appliedType = '미지정';
+    let serverNowMs = Date.now();
+
+    await db.runTransaction(async (tx) => {
+      const [codeSnap, userSnap] = await Promise.all([tx.get(codeRef), tx.get(userRef)]);
+
+      if (!codeSnap.exists) {
+        throw new ApiError(404, 'CODE_NOT_FOUND', '존재하지 않는 코드입니다.');
+      }
+
+      const codeData = codeSnap.data() || {};
+      const isMultiUse = codeData.isMultiUse === true;
+      if (codeData.isUsed === true && !isMultiUse) {
+        throw new ApiError(409, 'CODE_ALREADY_USED', '이미 사용된 코드입니다.');
+      }
+
+      const promoType = String(codeData.type || '미지정');
+      appliedType = promoType;
+      const durationMonths = Number(codeData.durationMonths) > 0
+        ? Math.floor(Number(codeData.durationMonths))
+        : 1;
+
+      const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+      const effectiveEmail = auth.email || userData.email || '';
+      const emailHash = tokenEmailHash || computeEmailHash(effectiveEmail);
+
+      const promoEmailDocId = makeTrialHistoryDocId(promoType, 'email', emailHash);
+      const promoDeviceDocId = makeTrialHistoryDocId(promoType, 'device', deviceHash);
+      const promoEmailRef = promoEmailDocId
+        ? db.collection(TRIAL_HISTORY_COLLECTION).doc(promoEmailDocId)
+        : null;
+      const promoDeviceRef = promoDeviceDocId
+        ? db.collection(TRIAL_HISTORY_COLLECTION).doc(promoDeviceDocId)
+        : null;
+
+      const [promoEmailSnap, promoDeviceSnap] = await Promise.all([
+        promoEmailRef ? tx.get(promoEmailRef) : Promise.resolve(null),
+        promoDeviceRef ? tx.get(promoDeviceRef) : Promise.resolve(null),
+      ]);
+
+      const usedPromotionTypes = Array.isArray(userData.usedPromotionTypes)
+        ? userData.usedPromotionTypes.map(String)
+        : [];
+
+      if (
+        usedPromotionTypes.includes(promoType) ||
+        (promoEmailSnap && promoEmailSnap.exists) ||
+        (promoDeviceSnap && promoDeviceSnap.exists)
+      ) {
+        throw new ApiError(409, 'PROMO_ALREADY_USED', '이미 참여하신 프로모션(이벤트)입니다.');
+      }
+
+      serverNowMs = Date.now();
+      const currentPremiumUntilMs = getTimestampMillis(userData.premiumUntil);
+      const newPremiumUntilMs = computeKstPromoExpiryMs(
+        currentPremiumUntilMs,
+        durationMonths,
+        serverNowMs
+      );
+      grantedUntilMs = newPremiumUntilMs;
+
+      const nowServerTs = admin.firestore.FieldValue.serverTimestamp();
+      if (!isMultiUse) {
+        tx.update(codeRef, {
+          isUsed: true,
+          usedBy: auth.uid,
+          usedAt: nowServerTs,
+        });
+      } else {
+        tx.update(codeRef, {
+          usedAt: nowServerTs,
+        });
+      }
+
+      const userUpdate = {
+        uid: auth.uid,
+        ...(effectiveEmail ? { email: effectiveEmail } : {}),
+        promoStartedAt: nowServerTs,
+        premiumUntil: admin.firestore.Timestamp.fromMillis(newPremiumUntilMs),
+        usedPromotionTypes: admin.firestore.FieldValue.arrayUnion(promoType),
+        ...(deviceHash ? { lastPromoDeviceHash: `device_${deviceHash}` } : {}),
+      };
+      if (!userSnap.exists) {
+        userUpdate.createdAt = nowServerTs;
+        userUpdate.isBanned = false;
+        userUpdate.isAdmin = false;
+      }
+      tx.set(userRef, userUpdate, { merge: true });
+
+      const kind = promoType === 'launch_trial' ? 'launch_trial' : 'promo_code';
+      if (promoEmailRef) {
+        tx.set(promoEmailRef, {
+          kind,
+          scope: 'email',
+          promoType,
+          code,
+          uid: auth.uid,
+          emailHash,
+          ...(deviceHash ? { deviceHash } : {}),
+          usedAt: nowServerTs,
+        });
+      }
+      if (promoDeviceRef) {
+        tx.set(promoDeviceRef, {
+          kind,
+          scope: 'device',
+          promoType,
+          code,
+          uid: auth.uid,
+          ...(emailHash ? { emailHash } : {}),
+          deviceHash,
+          usedAt: nowServerTs,
+        });
+      }
+    });
+
+    res.status(200).json({
+      ok: true,
+      premiumUntilMs: grantedUntilMs,
+      promoType: appliedType,
+      serverNowMs,
+    });
+  } catch (err) {
+    sendApiError(res, err, 'applyPromotionCode');
+  }
+});
+
+/**
+ * 회원 탈퇴 (체험/프로모션 영구 이력 보존 후 Firestore + Firebase Auth 일괄 안전 삭제)
+ */
+exports.deleteUserAccount = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', message: 'POST 요청만 지원합니다.' });
+    return;
+  }
+
+  try {
+    const auth = await verifyBearerAuth(req);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const incomingDeviceHash = normalizeClientDeviceHash(body.deviceHash);
+
+    const userRef = db.collection('users').doc(auth.uid);
+    const fcmRef = db.collection('fcm_tokens').doc(auth.uid);
+    const userSnap = await userRef.get();
+    const userData = userSnap.exists ? (userSnap.data() || {}) : {};
+
+    const effectiveEmail = auth.email || userData.email || '';
+    const emailHash = computeEmailHash(effectiveEmail);
+    const usedPromotionTypes = Array.isArray(userData.usedPromotionTypes)
+      ? userData.usedPromotionTypes.map(String)
+      : [];
+
+    const deviceHashSet = new Set();
+    if (incomingDeviceHash) deviceHashSet.add(incomingDeviceHash);
+    const storedTrialDev = extractServerDeviceHash(userData.lastTrialDeviceHash);
+    if (storedTrialDev) deviceHashSet.add(storedTrialDev);
+    const storedPromoDev = extractServerDeviceHash(userData.lastPromoDeviceHash);
+    if (storedPromoDev) deviceHashSet.add(storedPromoDev);
+
+    // 1. 탈퇴 전 무료체험/프로모션 영구 이력 보존
+    const batch = db.batch();
+    const nowServerTs = admin.firestore.FieldValue.serverTimestamp();
+    for (const promoType of usedPromotionTypes) {
+      const kind = promoType === 'launch_trial' ? 'launch_trial' : 'promo_code';
+      const emailDocId = makeTrialHistoryDocId(promoType, 'email', emailHash);
+      if (emailDocId) {
+        batch.set(
+          db.collection(TRIAL_HISTORY_COLLECTION).doc(emailDocId),
+          {
+            kind,
+            scope: 'email',
+            promoType,
+            uid: auth.uid,
+            emailHash,
+            source: 'account_deletion_preserve',
+            preservedAt: nowServerTs,
+          },
+          { merge: true }
+        );
+      }
+      for (const devHash of deviceHashSet) {
+        const devDocId = makeTrialHistoryDocId(promoType, 'device', devHash);
+        if (devDocId) {
+          batch.set(
+            db.collection(TRIAL_HISTORY_COLLECTION).doc(devDocId),
+            {
+              kind,
+              scope: 'device',
+              promoType,
+              uid: auth.uid,
+              ...(emailHash ? { emailHash } : {}),
+              deviceHash: devHash,
+              source: 'account_deletion_preserve',
+              preservedAt: nowServerTs,
+            },
+            { merge: true }
+          );
+        }
+      }
+    }
+
+    // 2. Firestore 유저 문서 및 FCM 토큰 삭제
+    if (userSnap.exists) {
+      batch.delete(userRef);
+    }
+    batch.delete(fcmRef);
+    await batch.commit();
+
+    // 3. Firebase Auth 계정 삭제 (서버 권한이므로 requires-recent-login 반쪽 탈퇴 없음)
+    try {
+      await admin.auth().deleteUser(auth.uid);
+    } catch (authErr) {
+      if (authErr && authErr.code !== 'auth/user-not-found') {
+        throw authErr;
+      }
+    }
+
+    res.status(200).json({ ok: true });
+  } catch (err) {
+    sendApiError(res, err, 'deleteUserAccount');
+  }
+});
+
+/**
+ * 1회성 관리자 전용: 기존 체험/프로모션 사용 유저의 이메일 해시를 trial_history로 일괄 백필
+ */
+exports.backfillTrialHistory = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', message: 'POST 요청만 지원합니다.' });
+    return;
+  }
+
+  try {
+    const auth = await verifyBearerAuth(req);
+    const callerSnap = await db.collection('users').doc(auth.uid).get();
+    if (!callerSnap.exists || callerSnap.data()?.isAdmin !== true) {
+      throw new ApiError(403, 'FORBIDDEN', '관리자 권한이 필요합니다.');
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const dryRun = body.dryRun === true;
+
+    const usersSnap = await db.collection('users').get();
+    const writes = [];
+    let launchTrialUsers = 0;
+    let promoUsers = 0;
+
+    usersSnap.forEach((docSnap) => {
+      const data = docSnap.data() || {};
+      const usedTypes = Array.isArray(data.usedPromotionTypes)
+        ? data.usedPromotionTypes.map(String)
+        : [];
+      if (usedTypes.length === 0) return;
+
+      if (usedTypes.includes('launch_trial')) launchTrialUsers++;
+      if (usedTypes.some((t) => t !== 'launch_trial')) promoUsers++;
+
+      const emailHash = computeEmailHash(data.email || '');
+      const deviceHashes = new Set();
+      const d1 = extractServerDeviceHash(data.lastTrialDeviceHash);
+      const d2 = extractServerDeviceHash(data.lastPromoDeviceHash);
+      if (d1) deviceHashes.add(d1);
+      if (d2) deviceHashes.add(d2);
+
+      for (const promoType of usedTypes) {
+        const kind = promoType === 'launch_trial' ? 'launch_trial' : 'promo_code';
+        const emailDocId = makeTrialHistoryDocId(promoType, 'email', emailHash);
+        if (emailDocId) {
+          writes.push({
+            docId: emailDocId,
+            payload: {
+              kind,
+              scope: 'email',
+              promoType,
+              uid: docSnap.id,
+              emailHash,
+              source: 'admin_backfill',
+              backfilledAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+          });
+        }
+        for (const devHash of deviceHashes) {
+          const devDocId = makeTrialHistoryDocId(promoType, 'device', devHash);
+          if (devDocId) {
+            writes.push({
+              docId: devDocId,
+              payload: {
+                kind,
+                scope: 'device',
+                promoType,
+                uid: docSnap.id,
+                ...(emailHash ? { emailHash } : {}),
+                deviceHash: devHash,
+                source: 'admin_backfill',
+                backfilledAt: admin.firestore.FieldValue.serverTimestamp(),
+              },
+            });
+          }
+        }
+      }
+    });
+
+    let writtenDocs = 0;
+    if (!dryRun && writes.length > 0) {
+      for (let i = 0; i < writes.length; i += 400) {
+        const chunk = writes.slice(i, i + 400);
+        const batch = db.batch();
+        for (const item of chunk) {
+          batch.set(
+            db.collection(TRIAL_HISTORY_COLLECTION).doc(item.docId),
+            item.payload,
+            { merge: true }
+          );
+        }
+        await batch.commit();
+        writtenDocs += chunk.length;
+      }
+    }
+
+    res.status(200).json({
+      ok: true,
+      dryRun,
+      scannedUsers: usersSnap.size,
+      launchTrialUsers,
+      promoUsers,
+      preparedDocs: writes.length,
+      writtenDocs,
+    });
+  } catch (err) {
+    sendApiError(res, err, 'backfillTrialHistory');
+  }
+});
