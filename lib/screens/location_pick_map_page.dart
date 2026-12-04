@@ -34,6 +34,7 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
   bool _searching = false;
   bool _userMovedMap = false;
   bool _programmaticMove = false;
+  bool _locationPermissionGranted = false;
   String _lastSearchedQuery = '';
   String _pickedAddressPreview = '';
   Timer? _reverseGeoDebounce;
@@ -60,6 +61,8 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
   }
 
   Future<void> _bootstrap() async {
+    await _syncLocationPermissionStatus();
+
     if (widget.initialLatLng != null &&
         GeocodingUtils.isValidSouthKoreaCoord(
           widget.initialLatLng!.latitude,
@@ -122,13 +125,25 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
     }
   }
 
+  Future<void> _syncLocationPermissionStatus() async {
+    try {
+      final perm = await Geolocator.checkPermission();
+      _locationPermissionGranted = perm == LocationPermission.always ||
+          perm == LocationPermission.whileInUse;
+    } catch (_) {
+      _locationPermissionGranted = false;
+    }
+  }
+
   Future<bool> _ensureLocationPermission() async {
     var perm = await Geolocator.checkPermission();
     if (perm == LocationPermission.denied) {
       perm = await Geolocator.requestPermission();
     }
-    return perm == LocationPermission.always ||
+    final granted = perm == LocationPermission.always ||
         perm == LocationPermission.whileInUse;
+    _locationPermissionGranted = granted;
+    return granted;
   }
 
   void _moveCamera(LatLng target, {double zoom = 15}) {
@@ -375,7 +390,7 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
                         _mapController = c;
                         _moveCamera(_markerPosition);
                       },
-                      myLocationEnabled: true,
+                      myLocationEnabled: _locationPermissionGranted,
                       onCameraMove: (CameraPosition pos) {
                         _markerPosition = pos.target;
                         if (!_programmaticMove) {

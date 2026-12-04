@@ -23,11 +23,10 @@ class _PermissionOnboardingPageState extends State<PermissionOnboardingPage> {
     });
 
     if (!kIsWeb && Platform.isAndroid) {
-      // 1. 일반 권한 일괄 요청 (알림, 마이크, 사진, 위치)
+      // 1. 일반 권한 일괄 요청 (알림, 마이크, 사진) - 위치 권한은 지도 화면 진입 시 필요 시점에 요청
       List<Permission> permissionsToRequest = [
         Permission.notification,
         Permission.microphone,
-        Permission.location,
         Permission.photos,
         Permission.storage,
       ];
@@ -226,7 +225,7 @@ class _PermissionOnboardingPageState extends State<PermissionOnboardingPage> {
                       iconColor: Colors.redAccent,
                       name: '위치',
                       isRequired: false,
-                      description: '내 위치 기반 콜포인트 지도 표시',
+                      description: '내 위치 기반 콜포인트 지도 표시 (지도 이용 시 요청)',
                     ),
                     _buildPermissionItem(
                       icon: Icons.layers,

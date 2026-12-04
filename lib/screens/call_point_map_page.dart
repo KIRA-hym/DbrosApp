@@ -123,8 +123,9 @@ class _CallPointMapPageState extends State<CallPointMapPage> {
   String? _selectedLocKey;
   final Map<String, List<CallPointData>> _groupedPoints = {};
 
-  /// 마커 식별이 가능한 근접 줌 (전국 bounds 맞춤 대신 현재 위치 중심).
-  static const double _localDetailZoom = 16.0;
+  /// 대략적 위치(COARSE, 반경 ~1km) 기준 주변 동네 전체가 한눈에 들어오는 기본 줌.
+  /// (정밀 위치 ACCESS_FINE_LOCATION 복귀 시 16.0으로 조정 가능)
+  static const double _localDetailZoom = 14.5;
   static const int _maxMarkersPerViewport = 250;
 
   LatLng _cameraTarget = const LatLng(37.5665, 126.9780);
@@ -229,7 +230,7 @@ class _CallPointMapPageState extends State<CallPointMapPage> {
     try {
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
+          accuracy: LocationAccuracy.medium,
           timeLimit: Duration(seconds: 6),
         ),
       );
