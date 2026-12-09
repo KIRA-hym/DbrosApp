@@ -470,6 +470,40 @@ class LogiColmannerOcr {
     return _inferLogiGrossFareFromPlatformFee(only) ?? only;
   }
 
+  /// 줄바꿈으로 쪼개진 로지 고액 요금(예: `155` + `000` → `155,000`)만 인접 순수 숫자 조각에서 복원한다.
+  /// 거리·남음시간·이용개시번호('기'→7)·주소 등 비요금 줄은 배제하여 유령 숫자 접합을 원천 차단한다.
+  static int? _extractSplitLogiFareFromNumericFragments(List<String> lines) {
+    int? best;
+    for (var i = 0; i + 1 < lines.length; i++) {
+      final a = lines[i].trim();
+      final b = lines[i + 1].trim();
+      if (a.isEmpty || b.isEmpty) continue;
+      if (_isLogiDepositOrSettlementAmountLine(a) ||
+          _isLogiDepositOrSettlementAmountLine(b) ||
+          _isLogiCountdownRemainLine(a) ||
+          _isLogiCountdownRemainLine(b) ||
+          _isLogiFareClassNoiseLine(a) ||
+          _isLogiFareClassNoiseLine(b)) {
+        continue;
+      }
+      final cleanA = a.replaceAll(RegExp(r'[\s,.]'), '');
+      final cleanB = b.replaceAll(RegExp(r'[\s,.원₩P!]'), '');
+      if (!RegExp(r'^\d{1,3}$').hasMatch(cleanA) ||
+          !RegExp(r'^\d{3}$').hasMatch(cleanB)) {
+        continue;
+      }
+      final combined = parseLogiFareFromOcrText('$cleanA$cleanB');
+      if (combined != null &&
+          combined >= 10000 &&
+          combined <= 999999 &&
+          combined % 100 == 0 &&
+          (best == null || combined > best)) {
+        best = combined;
+      }
+    }
+    return best;
+  }
+
   static int _parseFare(
     List<String> lines, {
     List<TextBlock>? blocks,
@@ -562,13 +596,11 @@ class LogiColmannerOcr {
       }
       if (maxFare > (currentMax ?? 0)) currentMax = maxFare;
 
-      // [보완] 줄바꿈이나 기호 등으로 인해 155 000 처럼 요금 블록이 분리된 경우 (currentMax가 수수료로 오판된 경우)
-      // fullText를 공백으로 병합하여 진짜 요금을 추출해본다. (안전한 정규식 기반)
-      if (fullText != null) {
-        final mergedFare = parseLogiFareFromOcrText(fullText.replaceAll(RegExp(r'[\r\n]+'), ' '));
-        if (mergedFare != null && mergedFare > (currentMax ?? 0)) {
-          return mergedFare;
-        }
+      // [보완] 줄바꿈으로 요금 블록이 분리된 경우(예: 155\n000 → 155,000)만 인접 순수 숫자 조각을 안전 병합
+      // (전체 fullText를 공백 없이 합치면 거리/남음/이용개시번호 '기→7' 등이 요금과 접합되어 유령 숫자가 발생함)
+      final splitMergedFare = _extractSplitLogiFareFromNumericFragments(lines);
+      if (splitMergedFare != null && splitMergedFare > (currentMax ?? 0)) {
+        return splitMergedFare;
       }
 
       if (currentMax != null && currentMax >= 1000) return currentMax;
@@ -1242,6 +1274,7 @@ class LogiColmannerOcr {
       (m) => '${m.group(1)} ${m.group(2)}',
     );
     res = res.replaceAll(RegExp(r'[Q|/\\{}<>@]'), ' ');
+    res = res.replaceAll(RegExp(r'\s*\*+\s*$'), '');
     // 콜마너 법인 태그 OCR 오인식 제거: ★천사 → [좋/★/@/☆] + 천사 형태로 인식되는 패턴.
     // 예) '서울 양천구 목동 경인양행 좋천사' → '서울 양천구 목동 경인양행'
     // 주의: '천사동', '천사로' 등 일반 주소명은 앞에 특수문자가 없으므로 무영향.
@@ -1458,6 +1491,36 @@ class LogiColmannerOcr {
         }
         if (combinedLen >= t.length * 0.5) { // 50% 이상이 다른 토큰으로 채워진다면 노이즈 중복으로 간주 (기준 완화)
           continue; 
+        }
+        // [Additive-Only 보완] 뒤쪽에 붙은 8자 이상 축약 붙여쓰기 중복(예: '하남선동미사강변푸르지오2차') 제거
+        // - 앞쪽 토큰(j < i) 어근(시/구/아파트/오피스텔 제외)으로 70% 이상 덮이고,
+        // - 앞쪽 주소에 없는 새 번지/동호 숫자가 포함되지 않았을 때만 제거 (예: '광주태전동고불로180-27' 보호)
+        if (i > 0 && t.length >= 8) {
+          final earlierJoined = tokens.sublist(0, i).join(' ');
+          final newNumTokens = RegExp(r'\d+(?:-\d+)?').allMatches(t).map((m) => m.group(0)!);
+          final hasNewDetailNumber = newNumTokens.any((numStr) => !earlierJoined.contains(numStr));
+          if (!hasNewDetailNumber) {
+            final covered = List<bool>.filled(t.length, false);
+            for (var j = 0; j < i; j++) {
+              final stem = tokens[j]
+                  .replaceAll(RegExp(r'(?:아파트|오피스텔|시|구)$'), '')
+                  .trim();
+              if (stem.length < 2) continue;
+              var start = 0;
+              while (true) {
+                final idx = t.indexOf(stem, start);
+                if (idx < 0) break;
+                for (var k = idx; k < idx + stem.length; k++) {
+                  covered[k] = true;
+                }
+                start = idx + stem.length;
+              }
+            }
+            final coveredCount = covered.where((c) => c).length;
+            if (coveredCount >= t.length * 0.7) {
+              continue;
+            }
+          }
         }
       }
       result.add(t);
@@ -1767,6 +1830,16 @@ class LogiColmannerOcr {
       final t = line.trim();
       if (t.isEmpty) continue;
 
+      // [Additive-Only 보완] 출발지(groups)와 도착지(currentGroup)가 모두 수집된 상태에서
+      // 9~12자리 오더번호 줄(예: 1354114194)이 나오면 그 아래는 차량정보/하단버튼 영역이므로 도착지 마감
+      if (RegExp(r'^\d{9,12}$').hasMatch(t) &&
+          groups.isNotEmpty &&
+          currentGroup.isNotEmpty) {
+        groups.add(currentGroup);
+        currentGroup = [];
+        break;
+      }
+
       final n = _normalizeKey(t);
       final startsWithMetro = RegExp(
         ('^' + RemoteConfigService().regionPattern),
@@ -1833,6 +1906,15 @@ class LogiColmannerOcr {
               '법인', '전화', '고객', '메모', '경로', '안내',
               '완료', '배차', '갱신', '처리', '취소', '서명', '닫기'
             }.contains(t);
+        // [Additive-Only 보완] 오더번호가 OCR 누락된 경우 대비: 도착지 수집 후 단독 차종명 혼입 차단
+        final isStandaloneVehicleBrand = groups.isNotEmpty &&
+            currentGroup.isNotEmpty &&
+            const {
+              '벤츠', '아우디', '제네시스', '포르쉐', '테슬라', '볼보',
+              '렉서스', '폭스바겐', '미니쿠퍼', '레인지로버', '마세라티',
+              '재규어', '푸조', '쉐보레', 'BMW', 'bmw', 'G80', 'G90',
+              'GV70', 'GV80', 'EV6', 'EV9', 'K5', 'K8', 'K9',
+            }.contains(t);
         // sangse 그룹 내 도착지 오염 방지
         final inSangseGroup = currentGroup.any((e) => e.contains('상세:'));
         // ① Logi @-어노테이션 도착지 줄 → append 제외 ("섬마을1단지@" 등)
@@ -1848,7 +1930,7 @@ class LogiColmannerOcr {
             RegExp(r'^[가-힣]{2,6}동\s*\d*\s*가?[\s\)]').hasMatch(t) ||
             RegExp(r'^[가-힣]{2,6}(읍|면|리)[\s\)]').hasMatch(t)) &&
             _looksLikeLogiFinalDestinationGroup(t);
-        if (!shouldSkip && !isAtAnnotation && !hasEmbeddedMetro && t.length >= 2) {
+        if (!shouldSkip && !isStandaloneVehicleBrand && !isAtAnnotation && !hasEmbeddedMetro && t.length >= 2) {
           currentGroup.add(t);
         } else if (isAtAnnotation || hasEmbeddedMetro) {
           // @-어노테이션(섬마을1단지@ 등) 및 내장 metro 패턴 모두 →

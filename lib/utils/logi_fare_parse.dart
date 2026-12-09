@@ -96,21 +96,54 @@ int? parseLogiFareFromOcrText(String raw) {
 /// [colmanner]이 true이면 콜마너용 패턴을 우선한다.
 int? parseGrossFareRegexFromFullText(String fullText, {bool colmanner = false}) {
   if (fullText.trim().isEmpty) return null;
-  // 입금액, 차감 등 수수료 관련 줄을 원천 제거하여 오인식 방지
-  final validLines = fullText.split(RegExp(r'[\r\n]+')).where((l) {
-    final t = l.replaceAll(' ', '');
-    return !t.contains('입금') && !t.contains('차감') && !t.contains('수익') && !t.contains('잔액');
-  }).join(' ');
+  final rawLines = fullText
+      .split(RegExp(r'[\r\n]+'))
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
 
-  final flat = validLines.replaceAll(RegExp(r'\s+'), ' ').trim();
+  bool isColmannerDeductionDetailLine(String line) {
+    final compact = line.replaceAll(RegExp(r'\s+'), '');
+    return compact.contains('운행수수료') ||
+        compact.contains('고용보험료') ||
+        compact.contains('산재보험료') ||
+        compact.contains('산자보험료');
+  }
+
+  // 입금액, 차감 등 수수료 관련 줄과 차감합계('합계: N원' 직후 차감 세부항목 인접)를 원천 제거하여 오인식 방지
+  final filteredLines = <String>[];
+  for (var i = 0; i < rawLines.length; i++) {
+    final l = rawLines[i];
+    final t = l.replaceAll(' ', '');
+    if (t.contains('입금') || t.contains('차감') || t.contains('수익') || t.contains('잔액')) {
+      continue;
+    }
+    if (colmanner && RegExp(r'^합계\s*[:：]').hasMatch(l)) {
+      var followedByDeduction = false;
+      for (var k = 1; k <= 3 && (i + k) < rawLines.length; k++) {
+        final nextCompact = rawLines[i + k].replaceAll(RegExp(r'\s+'), '');
+        if (nextCompact.contains('후불요금') || nextCompact.contains('후물요금')) {
+          break;
+        }
+        if (isColmannerDeductionDetailLine(rawLines[i + k])) {
+          followedByDeduction = true;
+          break;
+        }
+      }
+      if (followedByDeduction) continue;
+    }
+    filteredLines.add(l);
+  }
+
+  final flat = filteredLines.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
   if (colmanner) {
     // [이슈A 보완] '합계 : N원' 또는 '예상 후불요금 : N원' 형태 → 실제 운행 요금
-    // '요금 N원'보다 더 아래에 적히는 콜마너의 후불 합산 명세를 우선 추출
-    final hapgyeMatch = RegExp(r'(?:후불요금|합계)\s*[:：]\s*([\d,]+)원').firstMatch(flat);
-    if (hapgyeMatch != null) {
+    // '요금 N원'보다 더 아래에 적히는 콜마너의 후불 합산 명세를 우선 추출 (100원 단위 배수만 인정)
+    for (final hapgyeMatch
+        in RegExp(r'(?:후불요금|합계)\s*[:：]\s*([\d,]+)원').allMatches(flat)) {
       final v = int.tryParse(hapgyeMatch.group(1)!.replaceAll(',', ''));
-      if (v != null && v >= 10000 && v <= 999999) return v;
+      if (v != null && v >= 10000 && v <= 999999 && v % 100 == 0) return v;
     }
 
     final m = RegExp(r'(?:요\s*금|요금)\s*[:：]?\s*([\d\s,oOlLIi\.그기sSzZ]+)(?:원|\s)*(?=\()').firstMatch(flat);

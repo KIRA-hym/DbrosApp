@@ -2029,6 +2029,238 @@ SK북한산시티아파트 134동
       expect(parsed2.endLocation, '서울 강북구 미아동 SK북한산시티아파트 134동');
       expect(parsed2.grossFare, 23200);
     });
+
+    test('콜마너 차감합계(12,849원) 오인식 차단 및 도착지 축약 중복 토큰 제거 (2026-12-08 제보)', () {
+      const rawText = '''
+22:00 3 E T
+위치: 화정동 28청춘창업소 잔액: 202,601원
+고객전화
+지사명 K드라이브(K드라이브)
+고객명 *
+출발지
+도착지
+출도
+적요
+차감합계
+경기 고양시덕양구 화정동
+상황실
+킥보드x)고양덕양구청후문
+연락처
+경기 하남시 선동 미사강변푸르지오2차아파트
+요금 55,000원 (예상 수의금:43,483원)
+하남선동미사강변푸르지오2차@
+현금 55000원
+경로거리 : 46.7km
+입금합계 합계 : 0원
+고객위치
+배차 취소
+(예상소요시간 : 42분)
+킥보드금지 /5업/전화먼저//킥보드불가 /킥보드xl
+t친절히모셔주서요
+고객정보 리보드불가 /리보드x친절히모셔주세요
+합계: 12,849원
+예상 운행수수료 : 1,000원
+예상 고용보험료 : 239원
+예상 산재보험료 : 278원
+접수시간 오후09:5]
+15718138
+배차시간 오후09:5
+출도경로
+A
+상황실
+운행 시작
+G.l 60
+길안내
+''';
+      final parsed = LogiColmannerOcr.parseColmanner(rawText);
+      expect(parsed.grossFare, 55000);
+      expect(parsed.startLocation, '경기 고양시덕양구 화정동');
+      expect(parsed.endLocation, '경기 하남시 선동 미사강변푸르지오2차아파트');
+
+      // 실기기 Y좌표 정렬 시 하남선동미사강변푸르지오2차@ 줄이 요금 줄 위에 배치되는 경우도 중복 제거 검증
+      final ySortedRaw = rawText.replaceFirst(
+        '경기 하남시 선동 미사강변푸르지오2차아파트\n요금 55,000원 (예상 수의금:43,483원)\n하남선동미사강변푸르지오2차@',
+        '경기 하남시 선동 미사강변푸르지오2차아파트\n하남선동미사강변푸르지오2차@\n요금 55,000원 (예상 수의금:43,483원)',
+      );
+      final parsedY = LogiColmannerOcr.parseColmanner(ySortedRaw);
+      expect(parsedY.grossFare, 55000);
+      expect(parsedY.startLocation, '경기 고양시덕양구 화정동');
+      expect(parsedY.endLocation, '경기 하남시 선동 미사강변푸르지오2차아파트');
+    });
+
+    test('로지 fullText 통병합 유령요금(247,400원) 차단 및 오더번호 이후 차종(벤츠)·별표 제거 (2026-12-09 제보)', () {
+      const rawText = '''
+00:48 TT 0:
+상세배차정보
+운행 시작
+발주사
+이용개시번호
+요금
+입금액
+고객
+메모
+적요
+전화
+전화2
+출발지
+도착지
+고객ID
+오더번호
+차량번호
+경로
+안내
+92413309857
+40000
+80009
+일반 vvvip
+[5A꽃>1588-친구 070-4512-4088 00:44]
+고객과의 거리: 1009미터
+16분 24초 남음
+친절하고 안전하게 모셔주세요.
+0508-5061-1602
+미사아이에스비즈타워
+상세:경기 하남시 덕풍동 미사이아이에스비즈타워
+경기 부천시 중동)부천중동 위브더스테이트502동*
+54468
+1354114194
+벤츠
+출발지
+지도
+완료
+처리
+배차
+취소
+갱신
+5O80
+운행시작연기
+서명
+전화
+전화
+닫기
+''';
+      final parsed = LogiColmannerOcr.parseLogi(rawText);
+      expect(parsed.grossFare, 40000);
+      expect(parsed.startLocation, '경기 하남시 덕풍동 미사이아이에스비즈타워');
+      expect(parsed.endLocation, isNot(contains('벤츠')));
+      expect(parsed.endLocation.endsWith('*'), isFalse);
+      expect(parsed.endLocation, contains('위브더스테이트502동'));
+
+      // 실기기 Y좌표 정렬 재현: 거리(1009) + 남음(16분 24초) + 이용개시번호(기→7) + 40000 인접 시
+      // 과거 '10091624740000' -> '247400' 유령 숫자로 40,000원을 덮어쓰던 현상 완벽 차단 확인
+      const ySortedRaw = '''
+00:48 TT 0:
+상세배차정보
+운행 시작
+고객과의 거리: 1009미터
+16분 24초 남음
+발주사
+이용개시번호
+92413309857
+요금
+40000
+입금액
+80009
+고객
+일반 vvvip
+메모
+[5A꽃>1588-친구 070-4512-4088 00:44]
+적요
+친절하고 안전하게 모셔주세요.
+전화
+0508-5061-1602
+전화2
+출발지
+미사아이에스비즈타워
+상세:경기 하남시 덕풍동 미사이아이에스비즈타워
+도착지
+경기 부천시 중동)부천중동 위브더스테이트502동*
+고객ID
+54468
+오더번호
+1354114194
+차량번호
+벤츠
+5O80
+출발지
+지도
+완료
+처리
+배차
+취소
+갱신
+운행시작연기
+서명
+닫기
+''';
+      final parsedY = LogiColmannerOcr.parseLogi(ySortedRaw);
+      expect(parsedY.grossFare, 40000);
+      expect(parsedY.startLocation, '경기 하남시 덕풍동 미사이아이에스비즈타워');
+      expect(parsedY.endLocation, isNot(contains('벤츠')));
+      expect(parsedY.endLocation.endsWith('*'), isFalse);
+
+      // 기존 고액 분할 요금(155\n000 + 수수료 31,000) 복구 유지 확인
+      const splitHighFareRaw = '''
+상세완료정보
+요금
+입금액
+155
+000
+31000
+출발지
+상세:세종 세종시 금남면 봉암리 151-0
+도착지
+경기 성남시 정자동
+''';
+      final parsedSplit = LogiColmannerOcr.parseLogi(splitHighFareRaw);
+      expect(parsedSplit.grossFare, 155000);
+    });
+
+    test('카카오 프콜 3줄 출발지 밀림 방지 및 극동아파트 109동 보존·운영센터 노이즈 제외 (2026-12-08 제보)', () {
+      const rawText = '''
+SKT 8:39 1•
+배정 완료
+Tmoney
+GO
+TUrU
+CAR
+N
+TALK
+카드 |확정
+신문로1가
+신한투자증권 신한프리미어 패밀리오피스
+||
+광화문센터
+서울 동작구 사당동
+극동아파트 109동
+고객 0 운영센터
+배정취소 메뉴
+.ls6
+고객과 만날 장소 길찾기
+31,200
+고객에게 위치정보가 공유됩니다.
+법인
+밀어서 고객에게 도착알림
+고객
+(P)
+대리
+기사용
+kalkao T
+기사님
+핸들포유
+기사님
+LOGI
+DI
+CALLMANEF
+SOcar
+elecle
+대리 가계부
+''';
+      expect(KakaoCallCardOcr.detectKakaoProgram(rawText), KakaoCallCardOcr.programPro);
+      final parsed = KakaoCallCardOcr.parseScreen(const [], rawText);
+      expect(parsed.grossFare, 31200);
+      expect(parsed.startLocation, '신문로1가 신한투자증권 신한프리미어 패밀리오피스 광화문센터');
+      expect(parsed.endLocation, '서울 동작구 사당동 극동아파트 109동');
+    });
   });
 }
 

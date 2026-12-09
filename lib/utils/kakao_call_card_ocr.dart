@@ -390,6 +390,8 @@ class KakaoCallCardOcr {
       if (shortUi.contains(t)) return true;
     }
     if (t.contains('메모') || t.contains('메뉴') || t.contains('기사님') || t.contains('콜센터')) return true;
+    // [Additive-Only 보완] '고객 0 운영센터'(6자 초과) 등 카카오 하단 운영센터 버튼 줄 제외 (행정주소 보호)
+    if (t.contains('운영센터') && !RegExp(r'[시군구동읍면로길]').hasMatch(t)) return true;
     if (t.contains('현금') && t.contains('확정')) return true;
     if (t.contains('카드') && t.contains('확정')) return true;
     if (t.contains('지원금')) return true;
@@ -704,6 +706,35 @@ class KakaoCallCardOcr {
     print('DEBUG ADDR: $addrCandidates');
       if (addrCandidates.isEmpty) return ('', '');
     if (addrCandidates.length == 1) return (addrCandidates.first, '');
+
+    // [Additive-Only 보완] 프콜/일반 1종에서 출발지 상호가 길어 3줄로 줄바꿈된 경우 (출발 3줄 + 도착 2줄 = 5줄 이상)
+    // 조건: [2]가 광역/행정구역이 아닌 건물명 연속 줄이고, [3]이 명확한 광역 행정주소로 시작할 때만 적용
+    if (addrCandidates.length >= 5) {
+      final regionRx = RegExp(RemoteConfigService().regionPattern);
+      final c2 = addrCandidates[2].trim();
+      final c3 = addrCandidates[3].trim();
+      final m2 = regionRx.firstMatch(c2);
+      final m3 = regionRx.firstMatch(c3);
+      final c2StartsRegion = (m2 != null && m2.start == 0) || _looksRegionLike(c2);
+      final c3StartsMetro = m3 != null && m3.start == 0;
+      if (!c2StartsRegion && c3StartsMetro) {
+        final start = _joinAddressParts([
+          addrCandidates[0],
+          addrCandidates[1],
+          addrCandidates[2],
+        ]);
+        final end4 = addrCandidates[4].trim();
+        final m4 = regionRx.firstMatch(end4);
+        final String endRaw;
+        if (m4 != null && m3.group(0) == m4.group(0) && m4.start == 0) {
+          final end4Stripped = end4.substring(m4.end).trim();
+          endRaw = _joinAddressParts([c3, end4Stripped]);
+        } else {
+          endRaw = _joinAddressParts([c3, end4]);
+        }
+        return (start, _trimTrailingFareSuffix(endRaw));
+      }
+    }
 
     // 프콜/일반 1종(출발 2줄 + 도착 2줄) 대응 — 날짜 메타 줄은 후보에서 이미 제외됨
     if (addrCandidates.length >= 4) {
