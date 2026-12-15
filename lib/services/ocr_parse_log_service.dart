@@ -95,6 +95,11 @@ class OcrParseLogService {
       return int.tryParse(value?.toString().replaceAll(RegExp(r'[^0-9-]'), '') ?? '');
     }
 
+    double? asDouble(Object? value) {
+      if (value is num) return value.toDouble();
+      return double.tryParse(value?.toString().trim() ?? '');
+    }
+
     return {
       'id': row['id'],
       'work_date': (row['work_date'] as String?)?.trim(),
@@ -108,6 +113,10 @@ class OcrParseLogService {
       'net_income': asInt(row['net_income']),
       'departure': (row['start_location'] as String?)?.trim() ?? '',
       'destination': (row['end_location'] as String?)?.trim() ?? '',
+      'start_lat': asDouble(row['start_lat']),
+      'start_lng': asDouble(row['start_lng']),
+      'end_lat': asDouble(row['end_lat']),
+      'end_lng': asDouble(row['end_lng']),
       'waypoints': waypoints,
       'memo': (row['memo'] as String?)?.trim(),
       'image_path': (row['image_path'] as String?)?.trim(),

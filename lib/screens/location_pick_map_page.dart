@@ -16,11 +16,21 @@ class LocationPickMapPage extends StatefulWidget {
     required this.addressQuery,
     this.initialLatLng,
     this.title = '위치 선택',
+    this.peerAddress,
+    this.peerLat,
+    this.peerLng,
+    this.grossFare,
+    this.hasWaypoint = false,
   });
 
   final String addressQuery;
   final LatLng? initialLatLng;
   final String title;
+  final String? peerAddress;
+  final double? peerLat;
+  final double? peerLng;
+  final int? grossFare;
+  final bool hasWaypoint;
 
   @override
   State<LocationPickMapPage> createState() => _LocationPickMapPageState();
@@ -82,6 +92,11 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
       try {
         final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
           rawQuery,
+          peerLat: widget.peerLat,
+          peerLng: widget.peerLng,
+          peerAddress: widget.peerAddress,
+          grossFare: widget.grossFare,
+          hasWaypoint: widget.hasWaypoint,
         );
         if (loc != null) {
           _markerPosition = LatLng(loc.latitude, loc.longitude);
@@ -194,7 +209,14 @@ class _LocationPickMapPageState extends State<LocationPickMapPage> {
     }
     setState(() => _searching = true);
     try {
-      final loc = await GeocodingUtils.getCoordinateFromAddressFallback(raw);
+      final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+        raw,
+        peerLat: widget.peerLat,
+        peerLng: widget.peerLng,
+        peerAddress: widget.peerAddress,
+        grossFare: widget.grossFare,
+        hasWaypoint: widget.hasWaypoint,
+      );
       if (!mounted) return false;
       if (loc == null) {
         ScaffoldMessenger.of(context).showSnackBar(

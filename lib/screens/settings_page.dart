@@ -2748,28 +2748,67 @@ class _BatchGeocodeProgressDialogState
     for (final log in widget.logs) {
       if (!mounted) break;
 
-      final startLoc = log['start_location']?.toString() ?? '';
-      final endLoc = log['end_location']?.toString() ?? '';
+      final startLoc = log['start_location']?.toString().trim() ?? '';
+      final endLoc = log['end_location']?.toString().trim() ?? '';
+      final int? grossFare = (log['gross_fare'] as num?)?.toInt();
+      final bool hasWaypoint =
+          (log['waypoint']?.toString().trim() ?? '').isNotEmpty;
       final updateData = <String, dynamic>{};
 
-      if (log['start_lat'] == null && startLoc.isNotEmpty) {
+      double? currentStartLat = (log['start_lat'] as num?)?.toDouble();
+      double? currentStartLng = (log['start_lng'] as num?)?.toDouble();
+      double? currentEndLat = (log['end_lat'] as num?)?.toDouble();
+      double? currentEndLng = (log['end_lng'] as num?)?.toDouble();
+
+      final bool needStart = currentStartLat == null && startLoc.isNotEmpty;
+      final bool needEnd = currentEndLat == null && endLoc.isNotEmpty;
+      final bool geocodeEndFirst = needEnd &&
+          needStart &&
+          !GeocodingUtils.hasSidoPrefix(startLoc) &&
+          GeocodingUtils.hasSidoPrefix(endLoc);
+
+      Future<void> resolveStart() async {
+        if (!needStart) return;
         final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
           startLoc,
+          peerLat: currentEndLat,
+          peerLng: currentEndLng,
+          peerAddress: endLoc.isNotEmpty ? endLoc : null,
+          grossFare: grossFare,
+          hasWaypoint: hasWaypoint,
         );
         if (loc != null) {
+          currentStartLat = loc.latitude;
+          currentStartLng = loc.longitude;
           updateData['start_lat'] = loc.latitude;
           updateData['start_lng'] = loc.longitude;
         }
       }
 
-      if (log['end_lat'] == null && endLoc.isNotEmpty) {
+      Future<void> resolveEnd() async {
+        if (!needEnd) return;
         final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
           endLoc,
+          peerLat: currentStartLat,
+          peerLng: currentStartLng,
+          peerAddress: startLoc.isNotEmpty ? startLoc : null,
+          grossFare: grossFare,
+          hasWaypoint: hasWaypoint,
         );
         if (loc != null) {
+          currentEndLat = loc.latitude;
+          currentEndLng = loc.longitude;
           updateData['end_lat'] = loc.latitude;
           updateData['end_lng'] = loc.longitude;
         }
+      }
+
+      if (geocodeEndFirst) {
+        await resolveEnd();
+        await resolveStart();
+      } else {
+        await resolveStart();
+        await resolveEnd();
       }
 
       if (updateData.isNotEmpty) {

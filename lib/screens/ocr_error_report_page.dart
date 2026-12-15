@@ -10,7 +10,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 
 import '../services/auth_service.dart';
+import '../services/db_helper.dart';
 import '../services/ocr_parse_log_service.dart';
+import '../utils/geocoding_utils.dart';
 
 class OcrErrorReportPage extends StatefulWidget {
   const OcrErrorReportPage({super.key});
@@ -35,6 +37,10 @@ class OcrErrorReportPage extends StatefulWidget {
     required String endLocation,
     required String parseError,
     required String rawText,
+    double? startLat,
+    double? startLng,
+    double? endLat,
+    double? endLng,
   }) {
     final sb = StringBuffer();
     sb.writeln('[제보자 기본정보]');
@@ -54,6 +60,24 @@ class OcrErrorReportPage extends StatefulWidget {
       sb.writeln('- 경유지: $waypoint');
     }
     sb.writeln('- 도착지: ${endLocation.isEmpty ? "(없음)" : endLocation}');
+    final hasStartCoord =
+        GeocodingUtils.isValidSouthKoreaCoord(startLat, startLng);
+    final hasEndCoord = GeocodingUtils.isValidSouthKoreaCoord(endLat, endLng);
+    sb.writeln(
+      '- 출발좌표: ${hasStartCoord ? "${startLat!.toStringAsFixed(6)}, ${startLng!.toStringAsFixed(6)}" : "(미인식/없음)"}',
+    );
+    sb.writeln(
+      '- 도착좌표: ${hasEndCoord ? "${endLat!.toStringAsFixed(6)}, ${endLng!.toStringAsFixed(6)}" : "(미인식/없음)"}',
+    );
+    if (hasStartCoord && hasEndCoord) {
+      final distKm = GeocodingUtils.distanceKm(
+        startLat!,
+        startLng!,
+        endLat!,
+        endLng!,
+      );
+      sb.writeln('- 직선거리: ${distKm.toStringAsFixed(1)}km');
+    }
     if (parseError.isNotEmpty) {
       sb.writeln('- 에러: $parseError');
     }
@@ -103,6 +127,18 @@ class OcrErrorReportPage extends StatefulWidget {
           ? '$timeStr ($statusStr)'
           : statusStr;
 
+      final saved = entry['saved_drive_log'] as Map?;
+      double? readCoord(Object? raw) {
+        if (raw is num) return raw.toDouble();
+        return double.tryParse(raw?.toString().trim() ?? '');
+      }
+
+      int? readSavedId(Object? raw) {
+        if (raw is int) return raw;
+        if (raw is num) return raw.toInt();
+        return int.tryParse(raw?.toString().trim() ?? '');
+      }
+
       final entryId = entry['id']?.toString().trim();
       final itemId = (entryId != null && entryId.isNotEmpty)
           ? entryId
@@ -121,6 +157,11 @@ class OcrErrorReportPage extends StatefulWidget {
           waypoint: waypoint,
           parseError: isFail ? '인식 실패 로그' : '',
           capturedAt: capturedAt,
+          savedLogId: readSavedId(saved?['id']),
+          startLat: readCoord(saved?['start_lat']),
+          startLng: readCoord(saved?['start_lng']),
+          endLat: readCoord(saved?['end_lat']),
+          endLng: readCoord(saved?['end_lng']),
         ),
       );
     }
@@ -241,6 +282,35 @@ class _OcrErrorReportPageState extends State<OcrErrorReportPage> {
       final now = DateTime.now();
       final reportedAt = now.toIso8601String().replaceFirst('T', ' ').substring(0, 19);
 
+      double? startLat = item.startLat;
+      double? startLng = item.startLng;
+      double? endLat = item.endLat;
+      double? endLng = item.endLng;
+
+      // 과거 로그이거나 저장 후 좌표가 갱신된 경우 DB에서 최신 좌표를 보완 조회
+      if (!kIsWeb &&
+          item.savedLogId != null &&
+          (!GeocodingUtils.isValidSouthKoreaCoord(startLat, startLng) ||
+              !GeocodingUtils.isValidSouthKoreaCoord(endLat, endLng))) {
+        try {
+          final db = await DriveLogDatabase.instance.database;
+          final rows = await db.query(
+            'drive_logs',
+            columns: ['start_lat', 'start_lng', 'end_lat', 'end_lng'],
+            where: 'id = ?',
+            whereArgs: [item.savedLogId],
+            limit: 1,
+          );
+          if (rows.isNotEmpty) {
+            final row = rows.first;
+            startLat ??= (row['start_lat'] as num?)?.toDouble();
+            startLng ??= (row['start_lng'] as num?)?.toDouble();
+            endLat ??= (row['end_lat'] as num?)?.toDouble();
+            endLng ??= (row['end_lng'] as num?)?.toDouble();
+          }
+        } catch (_) {}
+      }
+
       final content = OcrErrorReportPage.buildReportEmailContent(
         reporterEmail: email,
         deviceInfo: deviceInfo,
@@ -254,6 +324,10 @@ class _OcrErrorReportPageState extends State<OcrErrorReportPage> {
         endLocation: item.endLocation,
         parseError: item.parseError,
         rawText: item.rawText,
+        startLat: startLat,
+        startLng: startLng,
+        endLat: endLat,
+        endLng: endLng,
       );
 
       // 2. 고객지원 이메일 문의와 동일한 GAS 웹훅으로 관리자 메일 직접 발송
@@ -677,6 +751,11 @@ class OcrErrorReportItem {
   final String waypoint;
   final String parseError;
   final String capturedAt;
+  final int? savedLogId;
+  final double? startLat;
+  final double? startLng;
+  final double? endLat;
+  final double? endLng;
 
   const OcrErrorReportItem({
     required this.id,
@@ -690,5 +769,10 @@ class OcrErrorReportItem {
     required this.waypoint,
     required this.parseError,
     required this.capturedAt,
+    this.savedLogId,
+    this.startLat,
+    this.startLng,
+    this.endLat,
+    this.endLng,
   });
 }

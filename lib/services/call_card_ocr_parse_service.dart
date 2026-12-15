@@ -225,6 +225,13 @@ class CallCardOcrParseService {
     
     if (duplicates.isNotEmpty) {
       if (kDebugMode) print('Duplicate auto-save detected and blocked.');
+      final ocrLogId = logData['ocr_log_id']?.toString();
+      if (ocrLogId != null && ocrLogId.isNotEmpty) {
+        await OcrParseLogService.attachSavedDriveLog(
+          ocrLogId,
+          Map<String, dynamic>.from(duplicates.first),
+        );
+      }
       return duplicates.first['id'] as int?;
     }
 

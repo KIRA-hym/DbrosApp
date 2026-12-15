@@ -8,7 +8,6 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
-import 'package:geocoding/geocoding.dart';
 import 'package:http/http.dart' as http;
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:intl/intl.dart';
@@ -969,37 +968,71 @@ RULES:
         );
       }
 
-      // ── 백그라운드 지오코딩 (주소 변경 시 좌표 갱신) ────────────
+      // ── 백그라운드 지오코딩 (주소 변경 시 좌표 갱신, 동명이인·요금·앵커 가드 공통 적용) ────
       Future.microtask(() async {
-        if (data['start_location'] != null) {
+        final startAddr = _startLocCon.text.trim();
+        final endAddr = _endLocCon.text.trim();
+        final grossFare = int.tryParse(
+          _incomeCon.text.replaceAll(RegExp(r'[^0-9]'), ''),
+        );
+        final hasWaypoint = _waypointCon.text.trim().isNotEmpty;
+        final needStart = data['start_location'] != null && startAddr.isNotEmpty;
+        final needEnd = data['end_location'] != null && endAddr.isNotEmpty;
+        final geocodeEndFirst = needEnd &&
+            needStart &&
+            !GeocodingUtils.hasSidoPrefix(startAddr) &&
+            GeocodingUtils.hasSidoPrefix(endAddr);
+
+        Future<void> resolveStart() async {
+          if (!needStart) return;
           try {
-            final locs = await locationFromAddress(
-              normalizeAddressForGeocode(_startLocCon.text),
+            final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+              startAddr,
+              peerLat: _endLat,
+              peerLng: _endLng,
+              peerAddress: endAddr.isNotEmpty ? endAddr : null,
+              grossFare: grossFare,
+              hasWaypoint: hasWaypoint,
             );
-            if (locs.isNotEmpty && mounted) {
+            if (loc != null && mounted) {
               setState(() {
-                _startLat = locs.first.latitude;
-                _startLng = locs.first.longitude;
+                _startLat = loc.latitude;
+                _startLng = loc.longitude;
               });
             }
           } catch (e) {
-            debugPrint('AI Start Geocode error: ${e}');
+            debugPrint('AI Start Geocode error: $e');
           }
         }
-        if (data['end_location'] != null) {
+
+        Future<void> resolveEnd() async {
+          if (!needEnd) return;
           try {
-            final locs = await locationFromAddress(
-              normalizeAddressForGeocode(_endLocCon.text),
+            final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+              endAddr,
+              peerLat: _startLat,
+              peerLng: _startLng,
+              peerAddress: startAddr.isNotEmpty ? startAddr : null,
+              grossFare: grossFare,
+              hasWaypoint: hasWaypoint,
             );
-            if (locs.isNotEmpty && mounted) {
+            if (loc != null && mounted) {
               setState(() {
-                _endLat = locs.first.latitude;
-                _endLng = locs.first.longitude;
+                _endLat = loc.latitude;
+                _endLng = loc.longitude;
               });
             }
           } catch (e) {
-            debugPrint('AI End Geocode error: ${e}');
+            debugPrint('AI End Geocode error: $e');
           }
+        }
+
+        if (geocodeEndFirst) {
+          await resolveEnd();
+          await resolveStart();
+        } else {
+          await resolveStart();
+          await resolveEnd();
         }
       });
 
@@ -1607,31 +1640,74 @@ RULES:
               : null;
       double? dlng = dlat != null ? _endLng : null;
 
-      if (slat == null || slng == null) {
-        final loc = await GeocodingUtils.getCoordinateFromAddressFallback(start);
+      final grossFare = int.tryParse(
+        _incomeCon.text.replaceAll(RegExp(r'[^0-9]'), ''),
+      );
+      final hasWaypoint = _waypointCon.text.trim().isNotEmpty;
+      final needStart = slat == null || slng == null;
+      final needEnd = dlat == null || dlng == null;
+      final geocodeEndFirst = needEnd &&
+          needStart &&
+          !GeocodingUtils.hasSidoPrefix(start) &&
+          GeocodingUtils.hasSidoPrefix(end);
+
+      Future<void> resolveStart() async {
+        if (!needStart) return;
+        final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+          start,
+          peerLat: dlat,
+          peerLng: dlng,
+          peerAddress: end.isNotEmpty ? end : null,
+          grossFare: grossFare,
+          hasWaypoint: hasWaypoint,
+        );
         if (loc != null) {
           slat = loc.latitude;
           slng = loc.longitude;
         }
       }
-      if (dlat == null || dlng == null) {
-        final loc = await GeocodingUtils.getCoordinateFromAddressFallback(end);
+
+      Future<void> resolveEnd() async {
+        if (!needEnd) return;
+        final loc = await GeocodingUtils.getCoordinateFromAddressFallback(
+          end,
+          peerLat: slat,
+          peerLng: slng,
+          peerAddress: start.isNotEmpty ? start : null,
+          grossFare: grossFare,
+          hasWaypoint: hasWaypoint,
+        );
         if (loc != null) {
           dlat = loc.latitude;
           dlng = loc.longitude;
         }
       }
-      if (slat != null && slng != null && dlat != null && dlng != null) {
+
+      if (geocodeEndFirst) {
+        await resolveEnd();
+        await resolveStart();
+      } else {
+        await resolveStart();
+        await resolveEnd();
+      }
+      final resolvedSlat = slat;
+      final resolvedSlng = slng;
+      final resolvedDlat = dlat;
+      final resolvedDlng = dlng;
+      if (resolvedSlat != null &&
+          resolvedSlng != null &&
+          resolvedDlat != null &&
+          resolvedDlng != null) {
         final Uri naverRouteUri = Uri(
           scheme: "nmap",
           host: "route",
           path: "car",
           queryParameters: {
-            "slat": slat.toStringAsFixed(7),
-            "slng": slng.toStringAsFixed(7),
+            "slat": resolvedSlat.toStringAsFixed(7),
+            "slng": resolvedSlng.toStringAsFixed(7),
             "sname": startN.isNotEmpty ? startN : start,
-            "dlat": dlat.toStringAsFixed(7),
-            "dlng": dlng.toStringAsFixed(7),
+            "dlat": resolvedDlat.toStringAsFixed(7),
+            "dlng": resolvedDlng.toStringAsFixed(7),
             "dname": endN.isNotEmpty ? endN : end,
           },
         );
@@ -1687,6 +1763,19 @@ RULES:
                   ? LatLng(_startLat!, _startLng!)
                   : null,
           title: '출발 위치',
+          peerAddress: _endLocCon.text.trim().isNotEmpty
+              ? _endLocCon.text.trim()
+              : null,
+          peerLat: GeocodingUtils.isValidSouthKoreaCoord(_endLat, _endLng)
+              ? _endLat
+              : null,
+          peerLng: GeocodingUtils.isValidSouthKoreaCoord(_endLat, _endLng)
+              ? _endLng
+              : null,
+          grossFare: int.tryParse(
+            _incomeCon.text.replaceAll(RegExp(r'[^0-9]'), ''),
+          ),
+          hasWaypoint: _waypointCon.text.trim().isNotEmpty,
         ),
       ),
     );
@@ -1718,6 +1807,19 @@ RULES:
                   ? LatLng(_endLat!, _endLng!)
                   : null,
           title: '도착 위치',
+          peerAddress: _startLocCon.text.trim().isNotEmpty
+              ? _startLocCon.text.trim()
+              : null,
+          peerLat: GeocodingUtils.isValidSouthKoreaCoord(_startLat, _startLng)
+              ? _startLat
+              : null,
+          peerLng: GeocodingUtils.isValidSouthKoreaCoord(_startLat, _startLng)
+              ? _startLng
+              : null,
+          grossFare: int.tryParse(
+            _incomeCon.text.replaceAll(RegExp(r'[^0-9]'), ''),
+          ),
+          hasWaypoint: _waypointCon.text.trim().isNotEmpty,
         ),
       ),
     );

@@ -32,8 +32,67 @@ void main() {
       expect(content, contains('출발지: 상암동 투썸플레이스'));
       expect(content, contains('경유지: 홍대입구역'));
       expect(content, contains('도착지: 서울 강북구 미아동'));
+      expect(content, contains('출발좌표: (미인식/없음)'));
+      expect(content, contains('도착좌표: (미인식/없음)'));
       expect(content, contains('[OCR 원본 텍스트 (RAW)]'));
       expect(content, contains('SKT 2:56 10개'));
+    });
+
+    test('buildReportEmailContent는 유효한 출발·도착 좌표가 있으면 좌표와 직선거리를 함께 출력한다', () {
+      final content = OcrErrorReportPage.buildReportEmailContent(
+        reporterEmail: 'driver@test.com',
+        deviceInfo: 'Android 15 (SM-S928N)',
+        appVersion: '1.1.9+110903',
+        reportedAt: '2026-12-15 09:30:00',
+        capturedAt: '2026-12-13T06:45:12.000',
+        program: '카카오(프콜)',
+        grossFare: 19200,
+        startLocation: '논현동 강남서초출장타이어 배터리교체전문점',
+        waypoint: '',
+        endLocation: '서울 성동구 상왕십리동 센트라스아파트 103동',
+        parseError: '',
+        rawText: '배정 완료',
+        startLat: 37.513300,
+        startLng: 127.031400,
+        endLat: 37.564400,
+        endLng: 127.030800,
+      );
+
+      expect(content, contains('출발좌표: 37.513300, 127.031400'));
+      expect(content, contains('도착좌표: 37.564400, 127.030800'));
+      expect(content, contains('직선거리: 5.7km'));
+    });
+
+    test('parseLogEntries는 saved_drive_log의 좌표 및 저장 ID를 올바르게 매핑한다', () {
+      final items = OcrErrorReportPage.parseLogEntries([
+        {
+          'id': 'log_coord',
+          'captured_at': '2026-12-13T06:45:12.000',
+          'recognized': true,
+          'program': '카카오(프콜)',
+          'raw_text': '배정 완료',
+          'parsed_data': {
+            'departure': '논현동 강남서초출장타이어',
+            'destination': '서울 성동구 상왕십리동',
+            'waypoints': [],
+            'fee_amount': 19200,
+          },
+          'saved_drive_log': {
+            'id': 42,
+            'start_lat': 37.5133,
+            'start_lng': 127.0314,
+            'end_lat': 37.5644,
+            'end_lng': 127.0308,
+          },
+        },
+      ]);
+
+      expect(items.length, 1);
+      expect(items.first.savedLogId, 42);
+      expect(items.first.startLat, closeTo(37.5133, 0.0001));
+      expect(items.first.startLng, closeTo(127.0314, 0.0001));
+      expect(items.first.endLat, closeTo(37.5644, 0.0001));
+      expect(items.first.endLng, closeTo(127.0308, 0.0001));
     });
 
     test('parseLogEntries는 최신 역순 정렬 및 성공/실패 상태를 올바르게 매핑한다', () {

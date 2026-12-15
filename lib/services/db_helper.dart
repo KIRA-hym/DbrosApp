@@ -538,6 +538,9 @@ class DriveLogDatabase {
 
       final startLocStr = out['start_location']?.toString().trim() ?? '';
       final endLocStr = out['end_location']?.toString().trim() ?? '';
+      final int? grossFare = (out['gross_fare'] as num?)?.toInt();
+      final bool hasWaypoint =
+          (out['waypoint']?.toString().trim() ?? '').isNotEmpty;
       final bool needStart =
           startLocStr.isNotEmpty && (out['start_lat'] == null || out['start_lng'] == null);
       final bool needEnd =
@@ -579,6 +582,8 @@ class DriveLogDatabase {
             peerAddress: endLocStr.isNotEmpty ? endLocStr : null,
             hintGpsLat: hintGpsLat,
             hintGpsLng: hintGpsLng,
+            grossFare: grossFare,
+            hasWaypoint: hasWaypoint,
           );
           if (loc != null) {
             out['start_lat'] = loc.latitude;
@@ -597,6 +602,8 @@ class DriveLogDatabase {
             peerAddress: startLocStr.isNotEmpty ? startLocStr : null,
             hintGpsLat: hintGpsLat,
             hintGpsLng: hintGpsLng,
+            grossFare: grossFare,
+            hasWaypoint: hasWaypoint,
           );
           if (loc != null) {
             out['end_lat'] = loc.latitude;

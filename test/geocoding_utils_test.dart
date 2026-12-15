@@ -190,5 +190,156 @@ void main() {
       final gluedSuwon = GeocodingUtils.buildGeocodeCandidates('수원시팔달구인계동 456');
       expect(gluedSuwon.first, '수원시 팔달구 인계동 456');
     });
+
+    test('제보 사례(2026-12-13): 논현동 강남서초출장타이어 → 구 힌트 단축 확정 + 도심 2.5km 초과 서초구 튐 차단', () async {
+      final gangnamNonhyeon = _loc(37.5133, 127.0314);
+      final seochoDrift = _loc(37.4840, 127.0150); // 약 3.56km 이탈 (도심 2.5km 초과)
+      final incheonNonhyeon = _loc(37.4006, 126.7224);
+      final sangwangsimni = _loc(37.5644, 127.0308);
+      final queried = <String>[];
+
+      GeocodingUtils.addressSearchOverride = (query) async {
+        if (query == '논현동') {
+          return ['서울특별시 강남구 논현동', '인천광역시 남동구 논현동'];
+        }
+        return const [];
+      };
+      GeocodingUtils.locationFromAddressOverride = (query) async {
+        queried.add(query);
+        if (query == '대한민국 서울특별시 강남구 논현동') return [gangnamNonhyeon];
+        if (query == '대한민국 인천광역시 남동구 논현동') return [incheonNonhyeon];
+        if (query.contains('강남서초출장타이어')) return [seochoDrift];
+        return const [];
+      };
+
+      final result = await GeocodingUtils.getCoordinateFromAddressFallback(
+        '논현동 강남서초출장타이어 배터리교체전문점',
+        peerLat: sangwangsimni.latitude,
+        peerLng: sangwangsimni.longitude,
+        peerAddress: '서울 성동구 상왕십리동 센트라스아파트 103동',
+        grossFare: 19200,
+      );
+
+      expect(result, isNotNull);
+      expect(result!.latitude, closeTo(gangnamNonhyeon.latitude, 0.001));
+      expect(result.longitude, closeTo(gangnamNonhyeon.longitude, 0.001));
+      // 구 힌트('강남') + 도착지 시/도('서울') 일치로 인천 논현동 불필요 호출 생략
+      expect(queried.any((q) => q.contains('인천')), isFalse);
+    });
+
+    test('구 힌트 없는 동명이인(논현동)에서 인천 쪽 퍼지 POI 오탐(+18)이 떠도 요금 물리 검증+동일 시도로 서울 논현동 선택', () async {
+      final gangnamNonhyeon = _loc(37.5133, 127.0314);
+      final incheonNonhyeon = _loc(37.4006, 126.7224);
+      final incheonFuzzyPoi = _loc(37.4050, 126.7290); // 인천 논현동 중심에서 0.76km (detailMatched=true 유도)
+      final sangwangsimni = _loc(37.5644, 127.0308);
+
+      GeocodingUtils.addressSearchOverride = (query) async {
+        if (query == '논현동') {
+          return ['서울특별시 강남구 논현동', '인천광역시 남동구 논현동'];
+        }
+        return const [];
+      };
+      GeocodingUtils.locationFromAddressOverride = (query) async {
+        if (query == '대한민국 서울특별시 강남구 논현동') return [gangnamNonhyeon];
+        if (query == '대한민국 인천광역시 남동구 논현동') return [incheonNonhyeon];
+        // 최악 조건: 서울은 상세 미매칭, 인천만 부분 키워드로 퍼지 매칭 성공
+        if (query == '대한민국 인천광역시 남동구 논현동 배터리교체전문점') {
+          return [incheonFuzzyPoi];
+        }
+        return const [];
+      };
+
+      final result = await GeocodingUtils.getCoordinateFromAddressFallback(
+        '논현동 배터리교체전문점',
+        peerLat: sangwangsimni.latitude,
+        peerLng: sangwangsimni.longitude,
+        peerAddress: '서울 성동구 상왕십리동 센트라스아파트 103동',
+        grossFare: 19200,
+      );
+
+      expect(result, isNotNull);
+      expect(result!.latitude, closeTo(gangnamNonhyeon.latitude, 0.001));
+      expect(result.longitude, closeTo(gangnamNonhyeon.longitude, 0.001));
+    });
+
+    test('1순위 서울 앵커가 일시 실패해도 요금 물리 하한선 위반 타 시/도 후보(인천 논현동)는 오매칭 차단', () async {
+      final incheonNonhyeon = _loc(37.4006, 126.7224);
+      final sangwangsimni = _loc(37.5644, 127.0308);
+
+      GeocodingUtils.addressSearchOverride = (query) async {
+        if (query == '논현동') {
+          return ['서울특별시 강남구 논현동', '인천광역시 남동구 논현동'];
+        }
+        return const [];
+      };
+      GeocodingUtils.locationFromAddressOverride = (query) async {
+        // 서울 논현동 앵커 실패 시뮬레이션, 인천 논현동 및 bare '논현동'은 인천으로 반환
+        if (query.contains('서울특별시 강남구 논현동')) return const [];
+        if (query.contains('논현동')) return [incheonNonhyeon];
+        return const [];
+      };
+
+      final result = await GeocodingUtils.getCoordinateFromAddressFallback(
+        '논현동 무명매장',
+        peerLat: sangwangsimni.latitude,
+        peerLng: sangwangsimni.longitude,
+        peerAddress: '서울 성동구 상왕십리동 센트라스아파트 103동',
+        grossFare: 19200,
+      );
+
+      expect(result, isNull);
+    });
+
+    test('요금 기반 물리 거리 정합성 비대칭 평가 검증', () {
+      // 저가(19,200원) + 장거리(32.7km): 물리적 불가 강력 감점
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 19200,
+          peerDistKm: 32.7,
+        ),
+        -70.0,
+      );
+      // 정상 단거리(19,200원 + 5.7km): 단거리 적합 가점
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 19200,
+          peerDistKm: 5.7,
+        ),
+        8.0,
+      );
+      // 0원 후불콜: 요금 점수 비활성화
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 0,
+          peerDistKm: 32.7,
+        ),
+        0.0,
+      );
+      // 고가(45,000원) + 단거리(5km): 대기료·할증·경유지 예외 존중(감점 없음)
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 45000,
+          peerDistKm: 5.0,
+        ),
+        0.0,
+      );
+      // 고가(45,000원) + 장거리(32.7km): 경유지 없으면 적합 가점, 경유지 있으면 0
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 45000,
+          peerDistKm: 32.7,
+          hasWaypoint: false,
+        ),
+        15.0,
+      );
+      expect(
+        GeocodingUtils.evaluateFareDistanceScore(
+          grossFare: 45000,
+          peerDistKm: 32.7,
+          hasWaypoint: true,
+        ),
+        0.0,
+      );
+    });
   });
 }

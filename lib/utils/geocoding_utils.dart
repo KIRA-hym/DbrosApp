@@ -14,8 +14,12 @@ class GeocodingUtils {
   static const int _maxAnchorCacheSize = 200;
 
   /// 상세 주소 좌표가 소속 행정동 중심 좌표에서 벗어날 수 있는 최대 허용 반경 (km)
-  /// 예: 강남구 압구정동 ↔ 성북구 성북동 약 8.5km → 5km 초과로 오매칭 차단
+  /// 읍·면·리 등 광역 면적 기준 (특별시·광역시 동/가 단위는 [maxMetroDongDetailAnchorDistanceKm] 적용)
   static const double maxDetailAnchorDistanceKm = 5.0;
+
+  /// 특별시·광역시 도심 행정동(동·가) 상세 주소 이탈 허용 반경 (km)
+  /// 예: 강남구 논현동 ↔ 서초구 방배/서초동·용산구 한남동 등 인접 구 튐 차단
+  static const double maxMetroDongDetailAnchorDistanceKm = 2.5;
 
   /// 조건부 GPS 타이브레이커 허용 반경 (km) — 갤러리 재캡처 오판 방지
   static const double gpsTieBreakerRadiusKm = 3.0;
@@ -283,7 +287,14 @@ class GeocodingUtils {
     if (cached != null) return cached;
 
     final query = key.startsWith('대한민국') ? key : '대한민국 $key';
-    final loc = await _geocodeRaw(query, timeout: const Duration(seconds: 4));
+    var loc = await _geocodeRaw(query, timeout: const Duration(seconds: 4));
+    // 1차 실패 시 단기 쓰로틀링·접두어 미매칭 방어를 위해 1회 재시도
+    if (loc == null && key != query) {
+      if (locationFromAddressOverride == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+      loc = await _geocodeRaw(key, timeout: const Duration(seconds: 4));
+    }
     if (loc != null) {
       if (_dongAnchorCache.length >= _maxAnchorCacheSize) {
         _dongAnchorCache.remove(_dongAnchorCache.keys.first);
@@ -334,6 +345,87 @@ class GeocodingUtils {
   static bool _isMetroRegion(String? regionKey) =>
       regionKey == '서울' || regionKey == '경기' || regionKey == '인천';
 
+  static bool _isMajorCityRegion(String? regionKey) =>
+      regionKey == '서울' ||
+      regionKey == '부산' ||
+      regionKey == '대구' ||
+      regionKey == '인천' ||
+      regionKey == '광주' ||
+      regionKey == '대전' ||
+      regionKey == '울산';
+
+  /// 특별시·광역시 도심 동/가 단위는 2.5km, 읍·면·리 및 일반 시·군은 5.0km 허용 반경 적용
+  static double _detailAnchorLimitKm(String fullAdminOrUnit) {
+    final trimmed = fullAdminOrUnit.trim();
+    final tokens = trimmed.split(RegExp(r'\s+')).where((e) => e.isNotEmpty).toList();
+    if (tokens.isEmpty) return maxDetailAnchorDistanceKm;
+    final last = tokens.last;
+    final region = _extractSidoRegionKey(trimmed);
+    if (_isMajorCityRegion(region) &&
+        (last.endsWith('동') || last.endsWith('가'))) {
+      return maxMetroDongDetailAnchorDistanceKm;
+    }
+    return maxDetailAnchorDistanceKm;
+  }
+
+  /// 후보 풀 행정구역(`서울특별시 강남구 논현동`)의 자치구/일반구 명칭이
+  /// 상세 상호·주소 문자열(`강남서초출장타이어 배터리교체전문점`)에 명시적으로 포함되어 있는지 검사합니다.
+  /// 1글자 구(`중구`, `동구`, `서구`, `남구`, `북구`)는 오탐 방지를 위해 `'구'`까지 포함된 경우만 인정합니다.
+  static bool _detailMatchesCandidateGu(String fullAdmin, String detail) {
+    final compactDetail = detail.replaceAll(RegExp(r'\s+'), '');
+    if (compactDetail.isEmpty) return false;
+    final tokens = fullAdmin.trim().split(RegExp(r'\s+'));
+    for (final t in tokens) {
+      if (!t.endsWith('구')) continue;
+      if (compactDetail.contains(t)) return true;
+      final stem = t.substring(0, t.length - 1);
+      // 2글자 이상 구 어근만 인정 (예: '강남', '서초', '남동', '은평', '분당', '수지')
+      if (stem.length >= 2 && compactDetail.contains(stem)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 대리운전 요금(`grossFare`)과 출발↔도착 직선거리(`peerDistKm`)의 물리적 정합성을 비대칭 평가합니다.
+  /// - [하한선 위반(저가 + 장거리)]: 경유지 유무와 무관하게 물리적으로 불가능하므로 강력 감점 (`-15 ~ -70점`)
+  /// - [고가 + 단거리]: 심야할증·대기료·경유지·VIP콜 예외가 있으므로 절대 감점하지 않음 (`0점`)
+  /// - [요금-거리 구간 일치]: 경유지가 없을 때만 소폭 보조 가점 (`+8 ~ +15점`)
+  static double evaluateFareDistanceScore({
+    required int? grossFare,
+    required double peerDistKm,
+    bool hasWaypoint = false,
+  }) {
+    if (grossFare == null || grossFare <= 0) return 0.0;
+
+    // 1. 보수적 물리 하한선 체크 (직선 12km 이상 장거리 후보에 대해서만 적용)
+    // 실주행은 보통 직선거리 × 1.25~1.4배이므로, 10,000 + (d - 5) * 650 미만은 초저가 콜 기준에도 물리적 불가
+    if (peerDistKm >= 12.0) {
+      final minPlausibleFare = 10000.0 + (peerDistKm - 5.0) * 650.0;
+      if (grossFare < minPlausibleFare) {
+        final shortfallRatio = (minPlausibleFare - grossFare) / minPlausibleFare;
+        if (shortfallRatio >= 0.25) return -70.0;
+        if (shortfallRatio >= 0.10) return -35.0;
+        return -15.0;
+      }
+    }
+
+    // 2. 경유지가 없을 때 요금대-거리 구간 적합도 보조 가점 (고가 단거리 감점 없음)
+    if (!hasWaypoint) {
+      if (grossFare <= 22000 && peerDistKm <= 10.0) {
+        return 8.0;
+      }
+      if (grossFare >= 35000 && peerDistKm >= 15.0 && peerDistKm <= 65.0) {
+        final expectedStraightKm = (grossFare - 10000.0) / 1100.0;
+        if ((peerDistKm - expectedStraightKm).abs() <= 15.0) {
+          return 15.0;
+        }
+      }
+    }
+
+    return 0.0;
+  }
+
   /// 시/도 누락 주소에서 동 토큰과 나머지 상세 주소(건물/아파트/번지)를 분리합니다.
   /// 예) `압구정동 한양1차아파트` → dongToken=`압구정동`, detail=`한양1차아파트`
   static ({String dongToken, String? guToken, String detail})?
@@ -369,8 +461,9 @@ class GeocodingUtils {
     return null;
   }
 
-  /// 시/도 없는 주소(예: `압구정동 한양1차아파트`, `신사동 가로수길`)를
-  /// 1순위: 유일 행정동 → 2순위: 건물명/도착지 불변 팩트 → 3순위: 조건부 GPS → 4순위: 5km 앵커 검증
+  /// 시/도 없는 주소(예: `압구정동 한양1차아파트`, `신사동 가로수길`, `논현동 강남서초출장타이어`)를
+  /// 1순위: 유일 행정동 → 2순위: 콜카드 내부 불변 팩트(상호 구 힌트 + 요금 물리 검증 + 도착지 거리·동일 시/도 + 상세 건물명)
+  /// → 3순위: 조건부 GPS → 4순위: 행정동 앵커 반경 검증(도심 2.5km / 외곽 5km)
   /// 순으로 안전하게 좌표 변환합니다.
   static Future<Location?> _resolveWithoutSidoPrefix(
     String normalized, {
@@ -379,6 +472,8 @@ class GeocodingUtils {
     String? peerAddress,
     double? hintGpsLat,
     double? hintGpsLng,
+    int? grossFare,
+    bool hasWaypoint = false,
   }) async {
     final parts = _extractShortDongParts(normalized);
     if (parts == null) return null;
@@ -412,21 +507,51 @@ class GeocodingUtils {
       );
     }
 
-    // [2~3순위] 동명이인 행정동 (예: 신사동 2곳, 삼성동 2곳, 중동 13곳)
-    // 후보가 많으면 상대방(도착지) 시/도·수도권 권역 우선으로 상위 최대 5개 선별
+    // [2~3순위] 동명이인 행정동 (예: 논현동 2곳, 신사동 2곳, 삼성동 2곳, 중동 13곳)
     final peerRegion = _extractSidoRegionKey(peerAddress);
-    final prioritized = List<String>.from(exactMatches);
-    if (peerRegion != null) {
-      prioritized.sort((a, b) {
-        int rank(String full) {
-          final r = _extractSidoRegionKey(full);
-          if (r == peerRegion) return 0;
-          if (_isMetroRegion(peerRegion) && _isMetroRegion(r)) return 1;
-          return 2;
+
+    // [1.5순위 단축 확정] 상세 상호명에 후보 자치구 어근(예: '강남서초출장타이어' → '강남구')이
+    // 유일하게 매칭되고 도착지 시/도(peerRegion)와도 일치하면 불필요한 타 지역 지오코딩 호출 없이 즉시 확정
+    if (parts.detail.isNotEmpty) {
+      final detailGuMatches = exactMatches
+          .where((full) => _detailMatchesCandidateGu(full, parts.detail))
+          .toList();
+      if (detailGuMatches.length == 1 &&
+          peerRegion != null &&
+          _extractSidoRegionKey(detailGuMatches.first) == peerRegion) {
+        final fastResolved = await _geocodeFullAdminWithAnchorGuard(
+          detailGuMatches.first,
+          detail: parts.detail,
+        );
+        if (fastResolved != null) {
+          debugPrint(
+            '동명이인 행정동 구 힌트 단축 확정 ($normalized → ${detailGuMatches.first})',
+          );
+          return fastResolved;
         }
-        return rank(a).compareTo(rank(b));
-      });
+      }
     }
+
+    // 후보가 많으면 상세 구 힌트 + 상대방(도착지) 시/도·수도권 권역 우선으로 상위 최대 5개 선별
+    final prioritized = List<String>.from(exactMatches);
+    prioritized.sort((a, b) {
+      int rank(String full) {
+        final hasGuHint =
+            parts.detail.isNotEmpty && _detailMatchesCandidateGu(full, parts.detail);
+        final r = _extractSidoRegionKey(full);
+        int base = 2;
+        if (peerRegion != null) {
+          if (r == peerRegion) {
+            base = 0;
+          } else if (_isMetroRegion(peerRegion) && _isMetroRegion(r)) {
+            base = 1;
+          }
+        }
+        return base * 2 + (hasGuHint ? 0 : 1);
+      }
+
+      return rank(a).compareTo(rank(b));
+    });
 
     final candidatesToEval = prioritized.take(5).toList();
     final hasPeerCoord = isValidSouthKoreaCoord(peerLat, peerLng);
@@ -437,6 +562,7 @@ class GeocodingUtils {
       final anchor = await _geocodeDongAnchor(fullAdmin);
       if (anchor == null) continue;
 
+      final anchorLimitKm = _detailAnchorLimitKm(fullAdmin);
       Location chosen = anchor;
       bool detailMatchedWithinAnchor = false;
       if (parts.detail.isNotEmpty) {
@@ -448,7 +574,7 @@ class GeocodingUtils {
             anchor.latitude,
             anchor.longitude,
           );
-          if (distFromAnchor <= maxDetailAnchorDistanceKm) {
+          if (distFromAnchor <= anchorLimitKm) {
             chosen = detailLoc;
             // 단순 동 중심 좌표가 아닌 실제 상세 위치가 잡힌 경우 보너스 부여
             detailMatchedWithinAnchor = distFromAnchor > 0.03;
@@ -462,12 +588,15 @@ class GeocodingUtils {
       final double? gpsDist = hasGpsCoord
           ? distanceKm(anchor.latitude, anchor.longitude, hintGpsLat!, hintGpsLng!)
           : null;
+      final bool guHintMatched =
+          parts.detail.isNotEmpty && _detailMatchesCandidateGu(fullAdmin, parts.detail);
 
       evaluated.add(
         _EvaluatedDongCandidate(
           fullAdmin: fullAdmin,
           location: chosen,
           detailMatched: detailMatchedWithinAnchor,
+          guHintMatched: guHintMatched,
           peerDistKm: peerDist,
           gpsDistKm: gpsDist,
         ),
@@ -475,7 +604,28 @@ class GeocodingUtils {
     }
 
     if (evaluated.isEmpty) return null;
-    if (evaluated.length == 1) return evaluated.first.location;
+    if (evaluated.length == 1) {
+      final only = evaluated.first;
+      // 1순위 동일 시/도 후보가 앵커 일시 실패로 탈락하고 타 시/도 후보만 단독 생존했는데
+      // 요금 물리 하한선까지 명백히 위반(-35 이하)하면 엉뚱한 타 지역 좌표를 심지 않고 중단
+      if (candidatesToEval.length > 1 &&
+          peerRegion != null &&
+          _extractSidoRegionKey(only.fullAdmin) != peerRegion &&
+          only.peerDistKm != null) {
+        final farePenalty = evaluateFareDistanceScore(
+          grossFare: grossFare,
+          peerDistKm: only.peerDistKm!,
+          hasWaypoint: hasWaypoint,
+        );
+        if (farePenalty <= -35.0) {
+          debugPrint(
+            '동명이인 단독 타지역 후보 차단 ($normalized → ${only.fullAdmin}, fareScore=${farePenalty.toStringAsFixed(1)})',
+          );
+          return null;
+        }
+      }
+      return only.location;
+    }
 
     final double? minPeerDist = hasPeerCoord
         ? evaluated
@@ -483,18 +633,24 @@ class GeocodingUtils {
             .reduce((a, b) => a < b ? a : b)
         : null;
 
-    // 불변 팩트(건물명 매칭 + 도착지 거리/권역) 최우선 점수 산정 + 조건부 GPS 타이브레이커
+    // 불변 팩트(구 힌트 + 요금 물리 검증 + 도착지 거리·동일 시/도 + 건물명 매칭) 최우선 점수 산정 + 조건부 GPS 타이브레이커
     _EvaluatedDongCandidate best = evaluated.first;
     double bestScore = -1e9;
     for (final c in evaluated) {
       double score = 0.0;
 
-      // 2순위 A: 상세 건물/아파트명이 해당 행정동 반경 5km 내에서 실제 매칭됨
-      if (c.detailMatched) {
-        score += 40.0;
+      // 2순위 A: 상세 상호·주소 내 후보 자치구 어근 일치 (예: '강남서초출장타이어' ↔ 강남구)
+      if (c.guHintMatched) {
+        score += 25.0;
       }
 
-      // 2순위 B: 같은 콜의 상대방(도착지)과의 거리·권역 비교 (갤러리 재캡처에도 불변)
+      // 2순위 B: 상세 건물/아파트명이 해당 행정동 허용 반경 내에서 실제 매칭됨
+      // (비정형 업종 키워드 퍼지 오탐이 도착지 거리·시/도·요금 팩트를 역전하지 않도록 +18로 제한)
+      if (c.detailMatched) {
+        score += 18.0;
+      }
+
+      // 2순위 C: 같은 콜의 상대방(도착지)과의 거리 + 시/도 권역 비교 (동시 반영)
       if (c.peerDistKm != null) {
         final d = c.peerDistKm!;
         if (d > 80.0) {
@@ -504,20 +660,38 @@ class GeocodingUtils {
           // 가까울수록 높은 점수 (최대 50점)
           score += math.max(0.0, 50.0 - d * 1.2);
         }
-      } else if (peerRegion != null) {
+
+        // 2순위 D: 대리운전 요금 기반 물리적 거리 정합성 (저가 장거리 강력 감점 + 요금대 구간 보조 가점)
+        score += evaluateFareDistanceScore(
+          grossFare: grossFare,
+          peerDistKm: d,
+          hasWaypoint: hasWaypoint,
+        );
+      }
+
+      // 동일 시/도 권역 가점 (peerDistKm 유무와 무관하게 항상 반영)
+      if (peerRegion != null) {
         final r = _extractSidoRegionKey(c.fullAdmin);
         if (r == peerRegion) {
-          score += 30.0;
+          score += 25.0;
         } else if (_isMetroRegion(peerRegion) && _isMetroRegion(r)) {
-          score += 15.0;
+          score += 5.0;
         }
       }
 
       // 3순위: 조건부 실시간 GPS 타이브레이커
       // - 후보 동 반경 3km 이내 AND 상대방(도착지)과 모순되지 않을 때만 소폭 가점(+12)
-      // - 타 지역(집)에서 갤러리 재캡처 시에는 2순위(도착지/건물명)를 절대 뒤집지 못함
+      // - 타 지역(집)에서 갤러리 재캡처 시에는 2순위(도착지/건물명/요금)를 절대 뒤집지 못함
       if (c.gpsDistKm != null && c.gpsDistKm! <= gpsTieBreakerRadiusKm) {
-        final bool contradictsPeer = c.peerDistKm != null &&
+        final fareSupportsDistance = c.peerDistKm != null &&
+            evaluateFareDistanceScore(
+                  grossFare: grossFare,
+                  peerDistKm: c.peerDistKm!,
+                  hasWaypoint: hasWaypoint,
+                ) >
+                0;
+        final bool contradictsPeer = !fareSupportsDistance &&
+            c.peerDistKm != null &&
             minPeerDist != null &&
             (c.peerDistKm! - minPeerDist) > 15.0;
         if (!contradictsPeer) {
@@ -538,12 +712,14 @@ class GeocodingUtils {
   }
 
   /// 확정된 풀 행정동(`fullAdmin`)과 상세 지명(`detail`)을 지오코딩하되,
-  /// 상세 좌표가 행정동 중심(anchor)에서 5km 이상 벗어나면 오매칭으로 폐기하고 anchor를 반환합니다.
+  /// 상세 좌표가 행정동 중심(anchor)에서 허용 반경(도심 동/가 2.5km, 외곽 5km)을 벗어나면
+  /// 오매칭으로 폐기하고 anchor를 반환합니다.
   static Future<Location?> _geocodeFullAdminWithAnchorGuard(
     String fullAdmin, {
     required String detail,
   }) async {
     final anchor = await _geocodeDongAnchor(fullAdmin);
+    final limitKm = _detailAnchorLimitKm(fullAdmin);
 
     if (detail.isNotEmpty) {
       final detailQueries = <String>[
@@ -560,9 +736,9 @@ class GeocodingUtils {
               anchor.latitude,
               anchor.longitude,
             );
-            if (dist > maxDetailAnchorDistanceKm) {
+            if (dist > limitKm) {
               debugPrint(
-                '지오코딩 오매칭 차단: "$q" 좌표가 "$fullAdmin" 중심에서 ${dist.toStringAsFixed(1)}km 이탈 → 행정동 좌표로 폴백',
+                '지오코딩 오매칭 차단: "$q" 좌표가 "$fullAdmin" 중심에서 ${dist.toStringAsFixed(1)}km 이탈 (허용 ${limitKm.toStringAsFixed(1)}km) → 행정동 좌표로 폴백',
               );
               continue;
             }
@@ -576,8 +752,8 @@ class GeocodingUtils {
   }
 
   /// 상세 주소로 좌표 변환을 시도하고,
-  /// 1) 시/도 누락 시 로컬 `address.db` 기반 풀주소 보강 + 동명이인 판별(불변 팩트 우선 + 조건부 GPS),
-  /// 2) 상세 주소 좌표의 행정동 중심 5km 이탈(오매칭 튐) 자동 차단,
+  /// 1) 시/도 누락 시 로컬 `address.db` 기반 풀주소 보강 + 동명이인 판별(구 힌트·요금 물리 검증·도착지 거리/시도 + 조건부 GPS),
+  /// 2) 상세 주소 좌표의 행정동 중심 이탈(도심 2.5km / 외곽 5km) 자동 차단,
   /// 3) 정제·띄어쓰기 보정·번지/도로명·동 단위·대한민국 접두어 폴백 순으로 좌표를 구합니다.
   /// 대한민국 영토 내의 좌표가 아니면 null을 반환합니다.
   static Future<Location?> getCoordinateFromAddressFallback(
@@ -587,6 +763,8 @@ class GeocodingUtils {
     String? peerAddress,
     double? hintGpsLat,
     double? hintGpsLng,
+    int? grossFare,
+    bool hasWaypoint = false,
   }) async {
     final addr = address.trim();
     if (addr.isEmpty) return null;
@@ -596,8 +774,8 @@ class GeocodingUtils {
     final normalized = _spaceKoreanAdminTokens(normalizeAddressForGeocode(addr));
     final bool hasSido = normalized.isNotEmpty && _sidoPrefixRe.hasMatch(normalized);
 
-    // [신규 1차] 시/도 누락 주소(예: '압구정동 한양1차아파트', '신사동 가로수길')는
-    // 로컬 address.db 로 풀행정구역을 먼저 보강하고 5km 앵커 검증을 거침
+    // [신규 1차] 시/도 누락 주소(예: '압구정동 한양1차아파트', '논현동 강남서초출장타이어')는
+    // 로컬 address.db 로 풀행정구역을 먼저 보강하고 앵커 검증을 거침
     if (!hasSido && normalized.isNotEmpty) {
       final resolved = await _resolveWithoutSidoPrefix(
         normalized,
@@ -606,13 +784,15 @@ class GeocodingUtils {
         peerAddress: peerAddress,
         hintGpsLat: hintGpsLat,
         hintGpsLng: hintGpsLng,
+        grossFare: grossFare,
+        hasWaypoint: hasWaypoint,
       );
       if (resolved != null) {
         return resolved;
       }
     }
 
-    // [기존 2차 + 5km 앵커 검증] 풀주소(시/도 포함) 또는 로컬 DB 미매칭 주소 처리
+    // [기존 2차 + 앵커 검증] 풀주소(시/도 포함) 또는 로컬 DB 미매칭 주소 처리
     final candidates = buildGeocodeCandidates(addr);
     final deduped = _extractDedupedDetailedAddress(normalized);
     final primary = deduped ?? normalized;
@@ -620,6 +800,9 @@ class GeocodingUtils {
     final String? unitAnchorName = (hasSido && unitInfo != null)
         ? unitInfo.unitOnly
         : null;
+    final double unitLimitKm = unitAnchorName != null
+        ? _detailAnchorLimitKm(unitAnchorName)
+        : maxDetailAnchorDistanceKm;
 
     Location? unitAnchorLoc;
     bool anchorLoaded = false;
@@ -631,11 +814,35 @@ class GeocodingUtils {
       return unitAnchorLoc;
     }
 
+    final bool hasPeerCoordForFallback =
+        isValidSouthKoreaCoord(peerLat, peerLng);
+
     for (final candidate in candidates) {
       final loc = await _geocodeRaw(candidate);
       if (loc == null) continue;
 
-      // 풀주소 상세 후보(건물/아파트명 포함)가 행정동 중심에서 5km 초과 이탈하면 오매칭으로 건너뜀
+      // 시/도 누락 주소의 2차 폴백이 요금 물리 하한선을 명백히 위반(-35 이하)하는 타 지역 좌표면 차단
+      if (!hasSido && hasPeerCoordForFallback) {
+        final fallbackPeerDist = distanceKm(
+          loc.latitude,
+          loc.longitude,
+          peerLat!,
+          peerLng!,
+        );
+        final fareCheck = evaluateFareDistanceScore(
+          grossFare: grossFare,
+          peerDistKm: fallbackPeerDist,
+          hasWaypoint: hasWaypoint,
+        );
+        if (fareCheck <= -35.0) {
+          debugPrint(
+            '2차 폴백 요금 물리 위반 차단: "$candidate" (상대지 거리 ${fallbackPeerDist.toStringAsFixed(1)}km, fareScore=${fareCheck.toStringAsFixed(1)})',
+          );
+          continue;
+        }
+      }
+
+      // 풀주소 상세 후보(건물/아파트명 포함)가 행정동 중심에서 허용 반경 초과 이탈하면 오매칭으로 건너뜀
       final bool isBroaderThanUnit = unitAnchorName != null &&
           candidate != unitAnchorName &&
           candidate != '대한민국 $unitAnchorName';
@@ -648,9 +855,9 @@ class GeocodingUtils {
             anchor.latitude,
             anchor.longitude,
           );
-          if (dist > maxDetailAnchorDistanceKm) {
+          if (dist > unitLimitKm) {
             debugPrint(
-              '풀주소 오매칭 차단: "$candidate" 좌표가 "$unitAnchorName" 중심에서 ${dist.toStringAsFixed(1)}km 이탈',
+              '풀주소 오매칭 차단: "$candidate" 좌표가 "$unitAnchorName" 중심에서 ${dist.toStringAsFixed(1)}km 이탈 (허용 ${unitLimitKm.toStringAsFixed(1)}km)',
             );
             continue;
           }
@@ -687,6 +894,7 @@ class _EvaluatedDongCandidate {
   final String fullAdmin;
   final Location location;
   final bool detailMatched;
+  final bool guHintMatched;
   final double? peerDistKm;
   final double? gpsDistKm;
 
@@ -694,6 +902,7 @@ class _EvaluatedDongCandidate {
     required this.fullAdmin,
     required this.location,
     required this.detailMatched,
+    this.guHintMatched = false,
     this.peerDistKm,
     this.gpsDistKm,
   });
