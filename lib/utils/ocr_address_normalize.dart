@@ -212,8 +212,21 @@ String truncateLocationNoise(String s) {
   return res;
 }
 
+/// 카카오 콜카드 취소불가 배너/버튼 토큰('[취소불가]', '(취소불가)', '취소 불가', '배정 취소 불가' 등) 제거용 정규식
+final RegExp _kakaoCancelUnavailableTokenRe = RegExp(
+  r'(?:\[\s*|\(\s*)?(?:배정\s*)?취소\s*불가(?:\s*\]|\s*\))?',
+);
+
+/// 카카오 콜카드 배정취소 잔여 시간 배너 토큰('배정취소 가능 잔여 시간 : 54초', '잔여시간 : 0초' 등) 제거용 정규식
+final RegExp _kakaoCancelRemainingTimeTokenRe = RegExp(
+  r'(?:배정\s*취소\s*가능\s*)?잔여\s*시간\s*[:：]?\s*(?:\d+\s*초|취소\s*불가)?',
+);
+
 String stripCallCardUiNoiseTokens(String s) {
   var res = s;
+  // 괄호·공백 포함 취소불가 및 잔여시간 배너 토큰을 먼저 제거(빈 괄호 '[]' 잔존 방지)
+  res = res.replaceAll(_kakaoCancelUnavailableTokenRe, ' ');
+  res = res.replaceAll(_kakaoCancelRemainingTimeTokenRe, ' ');
   const compact = [
     '상황실연락처',
     '밑에서고객에게',

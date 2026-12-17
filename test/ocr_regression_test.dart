@@ -2261,6 +2261,146 @@ elecle
       expect(parsed.startLocation, '신문로1가 신한투자증권 신한프리미어 패밀리오피스 광화문센터');
       expect(parsed.endLocation, '서울 동작구 사당동 극동아파트 109동');
     });
+
+    test('카카오 T전화 2종 잔여시간 만료 후 취소불가 표기 시 출발지 누락·도착지 병합 방지 (2026-12-17 제보)', () {
+      List<TextBlock> makeBlocks(String raw) {
+        final lines = raw
+            .split('\n')
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        return [
+          for (var i = 0; i < lines.length; i++)
+            TextBlock(
+              text: lines[i],
+              lines: const [],
+              boundingBox: Rect.fromLTWH(20, 40.0 + i * 90.0, 900, 60),
+              recognizedLanguages: const [],
+              cornerPoints: const [],
+            ),
+        ];
+      }
+
+      // 1) 🟢 기존 정상 케이스: 잔여 시간 54초 표기 (제보 스크린샷 원형)
+      const normal54Sec = '''
+SKT 10:56 LTE 41
+T 전화 배정 완료
+배정취소 메뉴
+배정취소 가능 잔여 시간 : 54초
+강남구 신사동 후꾸짱 ☆천사
+성남시분당구 백현동 백현마을5단지아파트
+법인 무료보험
+카드 | 확정
+44,000 P
+고객 상황실 메모
+고객과 만날 장소 길찾기
+출발지에 도착하시면 도착완료 해주세요.
+밀어서 고객에게 도착알림
+''';
+      expect(KakaoCallCardOcr.detectKakaoProgram(normal54Sec), KakaoCallCardOcr.programPro);
+      final pNormal = KakaoCallCardOcr.parseScreen(makeBlocks(normal54Sec), normal54Sec);
+      expect(pNormal.startLocation, '강남구 신사동 후꾸짱 ☆천사');
+      expect(pNormal.endLocation, '성남시분당구 백현동 백현마을5단지아파트');
+      expect(pNormal.grossFare, 44000);
+
+      // 2) 🔴 제보 핵심 케이스: 대괄호 없는 단독 '취소불가' (위→아래 순서 + 실기기 ML Kit 컬럼 순서)
+      const plainCancelUnavailable = '''
+SKT 10:56 LTE 41
+T 전화 배정 완료
+취소불가
+메뉴
+강남구 신사동 후꾸짱 ☆천사
+성남시분당구 백현동 백현마을5단지아파트
+법인 무료보험
+카드 | 확정
+44,000 P
+고객 상황실 메모
+고객과 만날 장소 길찾기
+출발지에 도착하시면 도착완료 해주세요.
+밀어서 고객에게 도착알림
+''';
+      expect(KakaoCallCardOcr.detectKakaoProgram(plainCancelUnavailable), KakaoCallCardOcr.programPro);
+      final pPlain = KakaoCallCardOcr.parseScreen(
+        makeBlocks(plainCancelUnavailable),
+        plainCancelUnavailable,
+      );
+      expect(pPlain.startLocation, '강남구 신사동 후꾸짱 ☆천사');
+      expect(pPlain.endLocation, '성남시분당구 백현동 백현마을5단지아파트');
+      expect(pPlain.grossFare, 44000);
+
+      // 실기기 ML Kit 컬럼 정렬 순서 (카드|확정/고객 상단, 배정취소/취소불가 중앙·하단)
+      const mlkitColumnOrder = '''
+SKT 10:56 LTE 41
+T 전화 배정 완료
+카드 | 확정
+고객
+취소불가
+강남구 신사동 후꾸짱 ☆천사
+성남시분당구 백현동 백현마을5단지아파트
+상황실
+고객과 만날 장소 길찾기
+취소불가
+법인
+무료보험
+출발지에 도착하시면 도착완료 해주세요.
+44,000 P
+밀어서 고객에게 도착알림
+메뉴
+N 메모
+''';
+      final pMlkit = KakaoCallCardOcr.parseScreen(
+        makeBlocks(mlkitColumnOrder),
+        mlkitColumnOrder,
+      );
+      expect(pMlkit.startLocation, '강남구 신사동 후꾸짱 ☆천사');
+      expect(pMlkit.endLocation, '성남시분당구 백현동 백현마을5단지아파트');
+      expect(pMlkit.grossFare, 44000);
+
+      // 3) 🔴 변형 케이스: '취소 불가'(공백), '배정 취소 불가', 2중 '취소불가', 공백 변형 잔여시간
+      for (final banner in const [
+        '취소 불가',
+        '배정 취소 불가',
+        '취소가 불가합니다',
+        '취소불가\n취소불가',
+        '배정 취소 가능 잔여 시간 : 54초',
+        '잔여 시간 : 54초',
+      ]) {
+        final raw = '''
+T 전화 배정 완료
+$banner
+강남구 신사동 후꾸짱 ☆천사
+성남시분당구 백현동 백현마을5단지아파트
+법인 무료보험
+카드 | 확정
+44,000 P
+고객 상황실 메모
+''';
+        final p = KakaoCallCardOcr.parseScreen(makeBlocks(raw), raw);
+        expect(p.startLocation, '강남구 신사동 후꾸짱 ☆천사', reason: 'banner=$banner');
+        expect(p.endLocation, '성남시분당구 백현동 백현마을5단지아파트', reason: 'banner=$banner');
+        expect(p.grossFare, 44000, reason: 'banner=$banner');
+      }
+
+      // 4) 🟢 주소와 같은 줄로 병합된 '[취소불가]' / '취소 불가' 토큰 제거 및 주소 보존
+      for (final mergedStart in const [
+        '[취소불가] 강남구 신사동 후꾸짱 ☆천사',
+        '(취소 불가) 강남구 신사동 후꾸짱 ☆천사',
+        '취소불가 강남구 신사동 후꾸짱 ☆천사',
+      ]) {
+        final raw = '''
+T 전화 배정 완료
+$mergedStart
+성남시분당구 백현동 백현마을5단지아파트
+법인 무료보험
+카드 | 확정
+44,000 P
+고객 상황실 메모
+''';
+        final p = KakaoCallCardOcr.parseScreen(makeBlocks(raw), raw);
+        expect(p.startLocation, '강남구 신사동 후꾸짱 ☆천사', reason: 'merged=$mergedStart');
+        expect(p.endLocation, '성남시분당구 백현동 백현마을5단지아파트', reason: 'merged=$mergedStart');
+      }
+    });
   });
 }
 

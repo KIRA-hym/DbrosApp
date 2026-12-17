@@ -378,6 +378,42 @@ class KakaoCallCardOcr {
     return t.trim();
   }
 
+  /// 배정취소 가능 잔여 시간 배너의 OCR 공백 변형('배정 취소 가능 잔여 시간 : 54초', '잔여시간 : 0초' 등) 판별용 정규식
+  static final RegExp _cancelRemainingTimeBannerRe = RegExp(
+    r'(?:배정\s*취소\s*가능\s*)?잔여\s*시간\s*[:：]?\s*(?:\d+\s*초|취소\s*불가)?',
+  );
+
+  /// 취소불가 상태 배너/버튼('취소불가', '취소 불가', '[취소불가]', '(취소불가)', '배정 취소 불가' 등) 판별용 정규식
+  static final RegExp _cancelUnavailableBannerRe = RegExp(
+    r'(?:\[\s*|\(\s*)?(?:배정\s*)?취소\s*불가(?:\s*\]|\s*\))?',
+  );
+
+  /// 취소 상태 배너·버튼 줄인지 판별.
+  /// 같은 줄에 행정주소(시/군/구/동/읍/면/로/길)가 병합된 경우는 줄 전체를 버리지 않고 false를 반환하여
+  /// 이후 `stripCallCardUiNoiseTokens()`에서 취소불가 토큰만 정밀 제거하도록 보호한다.
+  static bool _isCancelStatusBannerLine(String t, String compact) {
+    if (_looksRegionLike(t)) return false;
+
+    if (compact.contains('취소불가') ||
+        compact.contains('취소가불가') ||
+        compact.contains('취소가능시간') ||
+        _cancelUnavailableBannerRe.hasMatch(t)) {
+      return true;
+    }
+
+    if (compact.contains('배정취소가능잔여시간') || compact.contains('배정취소')) {
+      return true;
+    }
+
+    if (compact.contains('잔여시간') &&
+        (_cancelRemainingTimeBannerRe.hasMatch(t) ||
+            RegExp(r'\d+\s*초|취소|불가').hasMatch(t))) {
+      return true;
+    }
+
+    return false;
+  }
+
   static bool _excludePaymentOrActionStrip(String text) {
     final t = text.trim();
     if (isCarrierStatusBarNoiseLine(t) ||
@@ -398,11 +434,10 @@ class KakaoCallCardOcr {
     if (t.contains('수익') && RegExp(r'\d').hasMatch(t)) return true;
     if (t.contains('밀어서') || t.contains('도착알림')) return true;
     if (t.contains('길찾기')) return true;
-    if (t.contains('배정취소 가능 잔여 시간')) return true;
-    if (t.contains('[취소불가]')) return true;
+    final compact = _compact(t);
+    if (_isCancelStatusBannerLine(t, compact)) return true;
     if (t.contains('고객과 만날 장소')) return true;
     if (t.contains('위치정보가 공유')) return true;
-    final compact = _compact(t);
     if (compact.contains('위치정보') && compact.contains('공유')) return true;
     if (t.contains('스크린샷을 삭제했어요')) return true;
     if (t.contains('통화가 종료되었습니다')) return true;
